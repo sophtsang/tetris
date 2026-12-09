@@ -1,24 +1,9 @@
-//! One game between two players, independent of how it is scheduled.
-//!
-//! All three servers drive the same `GameSession`: the threaded server from a
-//! thread, the multi-process server from a child process, the async server from
-//! a task. The session never touches a socket or the clock, so the tick
-//! logic and the traces are identical in every mode.
-//!
-//! Seeding: everything comes from the u64 seed sent in `GAME_START`. Build
-//! games with `config.with_seed(seed)` (see `random::seed_bytes_from_u64`).
-//! The client builds its bot from the same seeded config
-//! (`bot::bot_from_config`).
-//!
-//! Traces record what the server applied, not what clients sent: every
-//! action including `E`, through the last tick. If a client disconnects, the
-//! trace ends at the last completed tick.
-
+use std::fs;
 use std::io;
 use std::path::Path;
 
 use crate::bot::TetrisAction;
-use crate::game::Game;
+use crate::game::{Game, GameState};
 use crate::multiplayer::GameLog;
 use crate::resources::{Config, Tetrominoes};
 
@@ -46,7 +31,6 @@ pub struct TickReport {
 }
 
 pub struct GameSession {
-    seed: u64,
     games: [Game; 2],
     log: GameLog,
     /// One input slot per player, holding at most one action.
@@ -64,36 +48,97 @@ impl GameSession {
         seed: u64,
         max_ticks: u32,
     ) -> Result<Self, String> {
-        let _ = (config.with_seed(seed), tetrominoes, max_ticks);
-        todo!("build both games and the GameLog from the seeded config")
+        let config = config.with_seed(seed); 
+
+        let games = [
+            Game::new(config, tetrominoes.clone())?,
+            Game::new(config, tetrominoes)?,
+        ];
+
+        Ok(
+            GameSession {
+                games: games,
+                log: GameLog::new(config, 2),
+                slots: [None; 2],
+                tick: 0,
+                max_ticks: max_ticks,
+                trace: [Vec::new(), Vec::new()]
+            }
+        )
     }
 
-    /// Handles an `INPUT` from `player`: stored if the slot is empty,
-    /// discarded otherwise.
+    // Possible that INPUT arrives on an update tick from player, if player's 
+    // slot is empty, then store the action, else skip
     pub fn submit_input(&mut self, player: usize, action: TetrisAction) {
-        let _ = (player, action);
-        todo!()
+        if self.slots[player] == None {
+            self.slots[player] = Some(action);
+        }
+    }
+    
+    pub fn tick(&mut self) -> Result<TickReport, String> {
+        // i. take the action out of the player's slot, using E if the slot is empty
+        let mut actions = [TetrisAction::E; 2];
+
+        for p in 0..2 {
+            let action = self.slots[p].take().unwrap_or(TetrisAction::E);
+            actions[p] = action;
+            self.trace[p].push(action);
+
+            // iii. apply the actions to the gamd, advance one tick
+            match self.games[p].update(action.into())? {
+                GameState::ToppedOut => self.log.topped_out(p),
+                GameState::Playing => {},
+                GameState::Locked { rows_cleared } => {
+                    self.log.update_cleared(p, rows_cleared)
+                }
+            }
+        }
+
+        self.log.update(&mut self.games)?;
+
+        let topped_out = [
+            self.log.game_states[0] == GameState::ToppedOut,
+            self.log.game_states[1] == GameState::ToppedOut,
+        ];
+
+        let result = match topped_out {
+            [true, true] => Some(GameResult::Draw),
+            [true, false] => Some(GameResult::Winner(1)),
+            [false, true] => Some(GameResult::Winner(0)),
+            [false, false] if self.tick + 1 >= self.max_ticks => Some(GameResult::Draw),
+            [false, false] => None,
+        };
+
+        self.tick += 1;
+
+        Ok(TickReport {
+            tick: self.tick - 1,
+            applied: actions,
+            result: result
+        })
     }
 
-    /// Runs one tick: take both slots (`E` if empty), clear them, apply both
-    /// actions, advance the game, and check top-out and max ticks.
-    pub fn tick(&mut self) -> TickReport {
-        todo!()
+    // If the player disconnect, the other player auto wins.
+    pub fn forfeit(&self, player: usize) -> GameResult {
+        GameResult::Winner((player + 1) % 2)
     }
 
-    /// Ends the game because `player` disconnected: the other player wins.
-    /// No partial tick is added to the trace.
-    pub fn forfeit(&mut self, player: usize) -> GameResult {
-        let _ = player;
-        todo!()
-    }
+    // this is called once when game over:
+    // u64 seed /n player 0's actions /n player 1's actions
+    pub fn write_trace(&self, dir: &Path, seed: u64, game_id: &str) -> io::Result<()> {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(23 + self.trace[0].len() + self.trace[1].len());
+        // Writing to a String can't fail, so the unwraps never panic.
+        writeln!(out, "{seed}").unwrap();
+        for actions in &self.trace {
+            for action in actions {
+                // TetrisAction's Debug output is its letter: C W L R D H E.
+                write!(out, "{action:?}").unwrap();
+            }
+            out.push('\n');
+        }
 
-    /// Writes `<dir>/<game_id>.txt`:
-    /// - line 1: the u64 seed
-    /// - line 2: player 0's applied actions (P5 multiplayer format)
-    /// - line 3: player 1's applied actions
-    pub fn write_trace(&self, dir: &Path, game_id: &str) -> io::Result<()> {
-        let _ = (dir, game_id);
-        todo!()
+        fs::create_dir_all(dir)?;
+        fs::write(dir.join(format!("{game_id}.txt")), out)
     }
 }
