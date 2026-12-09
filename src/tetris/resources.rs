@@ -22,6 +22,14 @@ pub struct Config {
     pub garbage_queue_time: u32,
 }
 
+impl Config {
+    /// Returns this config with every seed derived from the u64 game seed.
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.random_seed = crate::random::seed_bytes_from_u64(seed);
+        self
+    }
+}
+
 /// (x, y) offset.
 pub type Offset = [i32; 2];
 

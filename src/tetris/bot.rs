@@ -2,6 +2,7 @@ use crate::action_inputs::Action;
 use crate::game::{Game, GameState};
 use crate::load_resources::load_resources;
 use crate::multiplayer::GameLog;
+use crate::resources::{Config, Tetrominoes};
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
@@ -268,9 +269,9 @@ impl SinglePlayerBot for PlacementBot {
     }
 }
 
-impl MultiPlayerBot for MultiplayerPlacementBot {
-    fn new(config: &Path) -> Self {
-        let (config, tetrominoes) = load_resources(config).unwrap();
+impl MultiplayerPlacementBot {
+    /// Builds the bot from an already loaded (and possibly reseeded) config.
+    pub fn from_config(config: Config, tetrominoes: Tetrominoes) -> Self {
         let games = [
             Game::new(config, tetrominoes.clone()).unwrap(),
             Game::new(config, tetrominoes).unwrap(),
@@ -280,6 +281,13 @@ impl MultiPlayerBot for MultiplayerPlacementBot {
             log: GameLog::new(config, 2),
             plan: RefCell::new(VecDeque::new()),
         }
+    }
+}
+
+impl MultiPlayerBot for MultiplayerPlacementBot {
+    fn new(config: &Path) -> Self {
+        let (config, tetrominoes) = load_resources(config).unwrap();
+        Self::from_config(config, tetrominoes)
     }
 
     fn get_move(&self) -> TetrisAction {
@@ -318,5 +326,29 @@ impl MultiPlayerBot for MultiplayerPlacementBot {
             && self.log.game_states[0] != GameState::ToppedOut
             && self.games[0].board.current_piece_position[1] == previous_y;
         PlacementBot::advance_plan(&self.plan, p_actions[0], still_valid);
+    }
+}
+
+/// Names accepted by `bot_from_name`. Add bot variants (weaker or different
+/// strategies for the load generator) here and in `bot_from_name`.
+pub const BOT_NAMES: &[&str] = &["good-bot", "bad-bot"];
+
+/// Gets a bot from its corresponding name, using the seed in `config.json`.
+pub fn bot_from_name(bot_name: &str, resources: &Path) -> Result<Box<dyn MultiPlayerBot>, String> {
+    let (config, tetrominoes) = load_resources(resources).map_err(|e| e.to_string())?;
+    bot_from_config(bot_name, config, tetrominoes)
+}
+
+/// Gets a bot from its corresponding name and an already loaded config. The
+/// client uses this with `config.with_seed(seed)` after `GAME_START`.
+pub fn bot_from_config(
+    bot_name: &str,
+    config: Config,
+    tetrominoes: Tetrominoes,
+) -> Result<Box<dyn MultiPlayerBot>, String> {
+    match bot_name {
+        "good-bot" => Ok(Box::new(MultiplayerPlacementBot::from_config(config, tetrominoes))),
+        "bad-bot" => Ok(Box::new(BadBot)),
+        other_name => Err(format!("{other_name} is not a valid bot type")),
     }
 }
