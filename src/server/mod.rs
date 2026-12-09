@@ -18,6 +18,7 @@ use clap::{Parser, ValueEnum};
 use crate::session::DEFAULT_MAX_GAME_TICKS;
 
 pub mod async_server;
+pub mod common;
 pub mod multi_process;
 pub mod threads;
 
