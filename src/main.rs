@@ -5,21 +5,12 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
-pub mod action_inputs;
-pub mod board;
-pub mod bot;
-pub mod game;
-pub mod load_resources;
-pub mod multiplayer;
-pub mod random;
-pub mod resources;
-
-use action_inputs::{Action, parse_action_input};
-use game::{Game, GameState};
-use load_resources::load_resources;
-use multiplayer::GameLog;
-use bot::{BadBot, MultiPlayerBot, MultiplayerPlacementBot};
-use resources::{Config, Tetrominoes};
+use p5_tetris::action_inputs::{Action, parse_action_input};
+use p5_tetris::bot::{BOT_NAMES, bot_from_name};
+use p5_tetris::game::{Game, GameState};
+use p5_tetris::load_resources::load_resources;
+use p5_tetris::multiplayer::GameLog;
+use p5_tetris::resources::{Config, Tetrominoes};
 
 /// Command-line arguments.
 #[derive(Parser, Debug)]
@@ -66,10 +57,7 @@ struct Args {
 
 /// Prints the list of available bots.
 fn list_bots() {
-    // this is not kept in sync automatically with the actual bots we have
-    // but tbh that would be overengineered for what we need
-    let bots = ["good-bot", "bad-bot"];
-    for bot in bots {
+    for bot in BOT_NAMES {
         println!("{bot}");
     }
 }
@@ -151,16 +139,6 @@ fn run_multi_player(
         println!("{p1_row}    {p2_row}");
     }
     Ok(())
-}
-
-/// Gets a bot from its corresponding name. 
-/// TODO: real error type if we ever get around to caring
-fn bot_from_name(bot_name: &str, config: &Path) -> Result<Box<dyn MultiPlayerBot>, String> {
-    match bot_name {
-        "good-bot" => Ok(Box::new(MultiplayerPlacementBot::new(config))),
-        "bad-bot" => Ok(Box::new(<BadBot as MultiPlayerBot>::new(config))),
-        other_name => Err(format!("{other_name} is not a valid bot type"))
-    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
