@@ -3,7 +3,7 @@
 
 use std::io;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Records the time each tick loop wakes up, before any other work.
 #[derive(Debug)]
@@ -33,10 +33,18 @@ impl TickRecorder {
     }
 }
 
-/// Queue times and fun scores for every match made. Written when the
-/// server shuts down, or periodically, in a format the group chooses.
+/// In-memory matchmaking measurements. Each score corresponds to two
+/// consecutive queue times, in player order.
 #[derive(Debug, Default)]
 pub struct MatchStats {
     pub queue_times_us: Vec<u64>,
     pub fun_scores: Vec<f64>,
+}
+
+impl MatchStats {
+    pub fn record(&mut self, wait: [Duration; 2], fun_score: f64) {
+        self.queue_times_us
+            .extend(wait.map(|duration| u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)));
+        self.fun_scores.push(fun_score);
+    }
 }
