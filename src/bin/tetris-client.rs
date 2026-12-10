@@ -64,7 +64,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
             }
             let (config, tetrominoes) = load_resources(&resources)?;
-            let game = client.matchmake(&username)?;
+            let mut game = client.matchmake(&username)?;
             let mut bot = bot_from_config(&bot, config.with_seed(game.seed), tetrominoes)?;
             let outcome = game.play(bot.as_mut())?;
             print!("{}", Response::GameOver(outcome));

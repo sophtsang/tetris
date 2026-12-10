@@ -65,4 +65,21 @@ impl MatchStats {
             .extend(wait.map(|duration| u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)));
         self.fun_scores.push(fun_score);
     }
+
+    pub fn len(&self) -> usize {
+        self.fun_scores.len()
+    }
+
+    /// CSV rows `<time_s>,<queue_us_p0>,<queue_us_p1>,<fun>` for matches
+    /// `from..`, all stamped with `time_s`.
+    pub fn csv_rows_since(&self, from: usize, time_s: u64) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        for i in from..self.fun_scores.len() {
+            let (q0, q1) = (self.queue_times_us[2 * i], self.queue_times_us[2 * i + 1]);
+            writeln!(out, "{time_s},{q0},{q1},{}", self.fun_scores[i]).unwrap();
+        }
+        out
+    }
 }
