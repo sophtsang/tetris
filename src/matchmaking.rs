@@ -9,6 +9,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::leaderboard::expected_score;
+
 /// A bot waiting for a game.
 #[derive(Debug, Clone)]
 pub struct QueuedBot {
@@ -37,14 +39,21 @@ impl Matchmaker {
 
     /// Returns false if the bot is already queued.
     pub fn enqueue(&mut self, bot: QueuedBot) -> bool {
-        let _ = bot;
-        todo!()
+        if self.contains(&bot.username) {
+            false
+        } else {
+            self.queue.push(bot);
+            true
+        }
     }
 
-    /// Removes a bot, for example because it disconnected while queued.
+    /// Removes a queued bot and returns whether it was present.
     pub fn remove(&mut self, username: &str) -> bool {
-        let _ = username;
-        todo!()
+        let Some(index) = self.queue.iter().position(|bot| bot.username == username) else {
+            return false;
+        };
+        self.queue.remove(index);
+        true
     }
 
     pub fn contains(&self, username: &str) -> bool {
@@ -53,14 +62,25 @@ impl Matchmaker {
 
     /// Takes every pair that should start now.
     pub fn take_pairs(&mut self, now: Instant) -> Vec<Pairing> {
-        let _ = now;
-        todo!()
+        let mut pairings = Vec::new();
+
+        while self.queue.len() >= 2 {
+            let p0 = self.queue.remove(0);
+            let p1 = self.queue.remove(0);
+            let wait = [
+                now.saturating_duration_since(p0.queued_at),
+                now.saturating_duration_since(p1.queued_at),
+            ];
+
+            pairings.push(Pairing { p0, p1, wait });
+        }
+
+        pairings
     }
 }
 
 /// The "fun" score of a match, defined by the group (for example, how close
 /// to 50% the expected win chance is). Higher is more fun.
 pub fn fun_score(elo_a: f64, elo_b: f64) -> f64 {
-    let _ = (elo_a, elo_b);
-    todo!()
+    1.0 - 2.0 * (expected_score(elo_a, elo_b) - 0.5).abs()
 }
