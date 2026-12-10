@@ -35,8 +35,18 @@ pub enum Response {
     Queuing,
     /// `LEADERBOARD <n>` followed by `n` rows.
     Leaderboard(Vec<LeaderboardRow>),
-    GameStart { player: usize, seed: u64 },
-    Frame { tick: u32, actions: [TetrisAction; 2] },
+    /// The header of a leaderboard being read one line at a time.
+    LeaderboardHeader {
+        count: usize,
+    },
+    GameStart {
+        player: usize,
+        seed: u64,
+    },
+    Frame {
+        tick: u32,
+        actions: [TetrisAction; 2],
+    },
     GameOver(Outcome),
 }
 
@@ -68,11 +78,25 @@ pub enum ParseError {
     InvalidAction,
 }
 
-/// Returns whether `name` is a valid username. The TA only requires ASCII
-/// and not all whitespace. Since fields are split on spaces, a name taken
-/// from a parsed line is a single word anyway.
+/// Returns whether `name` is a valid username that fits in one wire field.
 pub fn is_valid_username(name: &str) -> bool {
-    todo!("ASCII, not just whitespace, at most MAX_USERNAME_LEN: {name}")
+    name.len() <= MAX_USERNAME_LEN
+        && name.is_ascii()
+        && !name.trim().is_empty()
+        && !name.contains([' ', '\r', '\n'])
+}
+
+fn parse_action(action: &str) -> Result<TetrisAction, ParseError> {
+    match action {
+        "C" => Ok(TetrisAction::C),
+        "W" => Ok(TetrisAction::W),
+        "L" => Ok(TetrisAction::L),
+        "R" => Ok(TetrisAction::R),
+        "D" => Ok(TetrisAction::D),
+        "H" => Ok(TetrisAction::H),
+        "E" => Ok(TetrisAction::E),
+        _ => Err(ParseError::InvalidAction),
+    }
 }
 
 impl Request {
@@ -82,7 +106,47 @@ impl Request {
     /// - in a game: ignore the line (including an invalid action), so the
     ///   input slot keeps whatever it had.
     pub fn parse(line: &str) -> Result<Self, ParseError> {
-        todo!("parse request: {line}")
+        let fields: Vec<&str> = line.split(' ').collect();
+
+        match fields[0] {
+            "REGISTER" => {
+                if fields.len() != 2 {
+                    return Err(ParseError::BadArguments);
+                }
+                let username = fields[1];
+                if is_valid_username(username) {
+                    Ok(Request::Register(username.to_owned()))
+                } else {
+                    Err(ParseError::InvalidUsername)
+                }
+            }
+            "LEADERBOARD" => {
+                if fields.len() == 1 {
+                    Ok(Request::Leaderboard)
+                } else {
+                    Err(ParseError::BadArguments)
+                }
+            }
+            "MATCHMAKE" => {
+                if fields.len() != 2 {
+                    return Err(ParseError::BadArguments);
+                }
+                let username = fields[1];
+                if is_valid_username(username) {
+                    Ok(Request::Matchmake(username.to_owned()))
+                } else {
+                    Err(ParseError::InvalidUsername)
+                }
+            }
+            "INPUT" => {
+                if fields.len() != 2 {
+                    return Err(ParseError::BadArguments);
+                }
+                let action = parse_action(fields[1])?;
+                Ok(Request::Input(action))
+            }
+            _ => Err(ParseError::UnknownCommand),
+        }
     }
 }
 
@@ -90,21 +154,104 @@ impl Response {
     /// Parses one line (without the trailing `\n`). `LEADERBOARD <n>` only
     /// gives the header: the caller reads the `n` rows with `LeaderboardRow::parse`.
     pub fn parse(line: &str) -> Result<Self, ParseError> {
-        todo!("parse response: {line}")
+        let fields: Vec<&str> = line.split(' ').collect();
+
+        match fields[0] {
+            "OK" => {
+                if fields.len() != 1 {
+                    return Err(ParseError::BadArguments);
+                }
+                Ok(Response::Ok)
+            }
+            "ERR" => {
+                if fields.len() != 1 {
+                    return Err(ParseError::BadArguments);
+                }
+                Ok(Response::Err)
+            }
+            "QUEUING" => {
+                if fields.len() != 1 {
+                    return Err(ParseError::BadArguments);
+                }
+                Ok(Response::Queuing)
+            }
+            "LEADERBOARD" => {
+                if fields.len() != 2 {
+                    return Err(ParseError::BadArguments);
+                }
+                let count = fields[1].parse().map_err(|_| ParseError::BadArguments)?;
+                Ok(Response::LeaderboardHeader { count })
+            }
+            "GAME_START" => {
+                if fields.len() != 3 {
+                    return Err(ParseError::BadArguments);
+                }
+                let player = match fields[1] {
+                    "0" => 0,
+                    "1" => 1,
+                    _ => return Err(ParseError::BadArguments),
+                };
+                let seed = fields[2].parse().map_err(|_| ParseError::BadArguments)?;
+                Ok(Response::GameStart { player, seed })
+            }
+            "FRAME" => {
+                if fields.len() != 4 {
+                    return Err(ParseError::BadArguments);
+                }
+                let tick = fields[1].parse().map_err(|_| ParseError::BadArguments)?;
+                let actions = [parse_action(fields[2])?, parse_action(fields[3])?];
+                Ok(Response::Frame { tick, actions })
+            }
+            "GAMEOVER" => {
+                if fields.len() != 2 {
+                    return Err(ParseError::BadArguments);
+                }
+                let outcome = match fields[1] {
+                    "WIN" => Outcome::Win,
+                    "LOSS" => Outcome::Loss,
+                    "DRAW" => Outcome::Draw,
+                    _ => return Err(ParseError::BadArguments),
+                };
+                Ok(Response::GameOver(outcome))
+            }
+            _ => Err(ParseError::UnknownCommand),
+        }
     }
 }
 
 impl LeaderboardRow {
     pub fn parse(line: &str) -> Result<Self, ParseError> {
-        todo!("parse leaderboard row: {line}")
+        let fields: Vec<&str> = line.split(' ').collect();
+        let [rank, username, elo, wins, losses, draws] = fields.as_slice() else {
+            return Err(ParseError::BadArguments);
+        };
+        if !is_valid_username(username) {
+            return Err(ParseError::InvalidUsername);
+        }
+        let elo: f64 = elo.parse().map_err(|_| ParseError::BadArguments)?;
+        if !elo.is_finite() {
+            return Err(ParseError::BadArguments);
+        }
+        Ok(Self {
+            rank: rank.parse().map_err(|_| ParseError::BadArguments)?,
+            username: (*username).to_owned(),
+            elo,
+            wins: wins.parse().map_err(|_| ParseError::BadArguments)?,
+            losses: losses.parse().map_err(|_| ParseError::BadArguments)?,
+            draws: draws.parse().map_err(|_| ParseError::BadArguments)?,
+        })
     }
 }
 
-/// Formats the full line(s), including the trailing `\n`.
+/// Formats the request line, including the trailing `\n`.
 impl fmt::Display for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let _ = f;
-        todo!("format request")
+        match self {
+            Self::Register(username) => writeln!(f, "REGISTER {username}"),
+            Self::Leaderboard => writeln!(f, "LEADERBOARD"),
+            Self::Matchmake(username) => writeln!(f, "MATCHMAKE {username}"),
+            Self::Input(action) => writeln!(f, "INPUT {action:?}"),
+        }
     }
 }
 
@@ -112,7 +259,38 @@ impl fmt::Display for Request {
 /// writes the header and all rows.
 impl fmt::Display for Response {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let _ = f;
-        todo!("format response")
+        match self {
+            Response::Ok => writeln!(f, "OK"),
+            Response::Err => writeln!(f, "ERR"),
+            Response::Queuing => writeln!(f, "QUEUING"),
+            Response::Leaderboard(rows) => {
+                writeln!(f, "LEADERBOARD {}", rows.len())?;
+                for row in rows {
+                    writeln!(
+                        f,
+                        "{} {} {:.ELO_DECIMALS$} {} {} {}",
+                        row.rank, row.username, row.elo, row.wins, row.losses, row.draws
+                    )?;
+                }
+                Ok(())
+            }
+            Response::LeaderboardHeader { count } => writeln!(f, "LEADERBOARD {count}"),
+            Response::GameStart { player, seed } => writeln!(f, "GAME_START {player} {seed}"),
+            Response::Frame {
+                tick,
+                actions: [p0, p1],
+            } => writeln!(f, "FRAME {tick} {p0:?} {p1:?}"),
+            Response::GameOver(outcome) => {
+                writeln!(
+                    f,
+                    "GAMEOVER {}",
+                    match outcome {
+                        Outcome::Win => "WIN",
+                        Outcome::Loss => "LOSS",
+                        Outcome::Draw => "DRAW",
+                    }
+                )
+            }
+        }
     }
 }
