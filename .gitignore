@@ -1,9 +1,11 @@
-/target
-/cli-tests/p1.txt
-/cli-tests/p2.txt
+target/
+cli-tests/p1.txt
+cli-tests/p2.txt
+build/
 
 # Added by cargo
 #
 # already existing elements were commented out
 
 #/target
+results/

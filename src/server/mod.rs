@@ -18,6 +18,7 @@ use clap::{Parser, ValueEnum};
 use crate::session::DEFAULT_MAX_GAME_TICKS;
 
 pub mod async_server;
+pub mod common;
 pub mod multi_process;
 pub mod threads;
 
@@ -53,6 +54,11 @@ pub struct ServerArgs {
     /// Part 5: write `<dir>/<game-id>.txt` with per-tick interval and lateness.
     #[arg(long)]
     pub tick_stats: Option<PathBuf>,
+
+    /// Part 5: append `<time_s>,<queue_us_p0>,<queue_us_p1>,<fun>` for every
+    /// match made to this CSV file, about once a second.
+    #[arg(long)]
+    pub match_stats: Option<PathBuf>,
 
     /// Where the leaderboard is saved between restarts.
     #[arg(long, default_value = "leaderboard.json")]
