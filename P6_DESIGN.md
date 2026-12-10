@@ -53,6 +53,8 @@ All three servers drive the same `GameSession`: the threaded server from a threa
 ### [```stats```](src/stats.rs)
 The ```stats```  module contains measurements for Part 5. Nothing here writes to disk or stdout while a game runs: tick timestamps stay in memory and are written once the game ends.
 
+In particular, the game's quality of service is approximaged by the tick rate, and ```TickRecorder``` implements the logic for measuring tick rate and provides support for the ```---tick-stats <dir>``` flag, which logs tick interval and lateness for every tick ```k```.
+
 ## 2. Setup:
 
 ## 3. Methodology

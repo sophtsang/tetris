@@ -50,8 +50,7 @@ pub fn write_game_files(
         }
     }
     if let (Some(dir), Some(recorder)) = (tick_stats_dir, recorder) {
-        let period_us = TICK_PERIOD.as_micros() as u32;
-        if let Err(e) = recorder.write(dir, game_id, period_us) {
+        if let Err(e) = recorder.write(dir, game_id, TICK_PERIOD) {
             eprintln!("game {game_id}: could not write tick stats: {e}");
         }
     }
