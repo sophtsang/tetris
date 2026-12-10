@@ -53,11 +53,26 @@ All three servers drive the same `GameSession`: the threaded server from a threa
 ### [```stats```](src/stats.rs)
 The ```stats```  module contains measurements for Part 5. Nothing here writes to disk or stdout while a game runs: tick timestamps stay in memory and are written once the game ends.
 
-In particular, the game's quality of service is approximaged by the tick rate, and ```TickRecorder``` implements the logic for measuring tick rate and provides support for the ```---tick-stats <dir>``` flag, which logs tick interval and lateness for every tick ```k```.
+In particular, the game's quality of service is approximated by the tick rate, queue times, and fun. ```TickRecorder``` records the wake-up time of every tick and provides support for the ```--tick-stats <dir>``` flag, which logs tick interval and lateness for every tick ```k >= 1```. ```MatchStats``` records the queue time of both players and the fun score of every match made.
 
 ## 2. Setup:
 
 ## 3. Methodology
+For measurements of quality of service, we have our ```tick_interval``` value close to $T = \frac{1}{60} \ s = 16.67 \ ms$, but expected times are computed in nanoseconds. Rounding $T$ down to $16666 \ \mu s$ would add around $0.67 \ \mu s$ of fake lateness per tick, which accumulates to around $0.67 * k \ \mu s$ by tick ```k```, or around $12 \ ms$ by tick 18000 for a 5-minute game.
+
+Each tick timestamp $t_k$ is taken with ```std::time::Instant```, which is monotonic and will not jump if the VM's clock gets adjusted. $t_k$ is recorded immediately after the tick loop's sleep wakes up, before draining the input slots or doing any other work for that tick. The tick loop sleeps until the absolute deadline $start + k \times T$ instead of sleeping $T$ after the previous tick, so one late tick does not push back every tick after it.
+
+Tick timestamps are kept in memory via one ```Vec<u32>``` per game, which stores the offset of each tick from $t_0$ in microseconds. The ```Vec``` is preallocated with capacity ```max_game_ticks``` to prevent reallocation of memory mid-game. The choice of using a ```Vec``` over a histogram was due to the easy translation from ```Vec``` elements to per-tick lines format required by ```--tick-stats```. A ```u32``` holds about 71 minutes of offsets and is exceedingly capable of storing the offsets of a 5-minute game. Such offsets are pushed per tick into the ```Vec``` only if the ```--tick-stats``` flag is passed. Intervals and lateness are computed and written to disk only after the game ends.
+
+At 4 bytes per tick, a full 18000-tick game uses around $72 \ KB$ for its tick offsets, which counts towards the server's own memory usage. Thus, memory measurements should be run without ```--tick-stats```, or account for this overhead.
+
+### Sanity Check: Multi-Threaded Server
+To check that the measurements work, we ran ```--tick-stats``` on a single game of two good-bots on the multi-threaded server with a 1200-tick limit. This was run on localhost on a laptop (WSL), not on the Google Cloud Compute Engine and not under load, so these values are not load results. The outputs are as follows:
+- 1199 lines, as ```k``` starts at 1.
+- Tick intervals ranged between $16.074$ to $17.349 \ ms$, and averaged $16.667 \ ms$, which is exactly the tick rate of $T = \frac{1}{60} \ s$. This reflects that there is no accumulated drift over the 1200 ticks of this test.
+- Tick lateness ranged from $-23 \ \mu s$ to $725 \ \mu s$.
+
+One noticeable measurement is the slightly negative lateness values, which could be attributed to the fact that lateness is measured from $t_0$, which itself was late, given that it was taken after the first sleep wakes up. A later tick that wakes up faster than tick 0 would be a few microseconds early and cause this negative lateness.
 
 ## 4. Results
 
