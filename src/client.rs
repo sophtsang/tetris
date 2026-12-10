@@ -108,7 +108,7 @@ impl GameConnection {
     /// Plays the game to the end. Build `bot` after `matchmake`, from
     /// `config.with_seed(self.seed)` (`bot::bot_from_config`), so its
     /// simulation matches the server's.
-    pub fn play(mut self, bot: &mut dyn MultiPlayerBot) -> io::Result<Outcome> {
+    pub fn play(&mut self, bot: &mut dyn MultiPlayerBot) -> io::Result<Outcome> {
         let mut response = String::new();
         loop {
             let request = Request::Input(bot.get_move());

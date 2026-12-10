@@ -55,6 +55,11 @@ pub struct ServerArgs {
     #[arg(long)]
     pub tick_stats: Option<PathBuf>,
 
+    /// Part 5: append `<time_s>,<queue_us_p0>,<queue_us_p1>,<fun>` for every
+    /// match made to this CSV file, about once a second.
+    #[arg(long)]
+    pub match_stats: Option<PathBuf>,
+
     /// Where the leaderboard is saved between restarts.
     #[arg(long, default_value = "leaderboard.json")]
     pub leaderboard_file: PathBuf,

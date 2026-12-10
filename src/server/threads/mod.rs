@@ -4,7 +4,8 @@ mod game;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -38,6 +39,7 @@ struct Server {
     trace_dir: Option<PathBuf>,
     tick_stats_dir: Option<PathBuf>,
     leaderboard_file: PathBuf,
+    match_stats_file: Option<PathBuf>,
 
     leaderboard: Mutex<Leaderboard>,
     /// Set when the leaderboard changes; cleared by the saver thread.
@@ -96,6 +98,7 @@ pub fn run(args: &ServerArgs) -> io::Result<()> {
         trace_dir: args.trace_dir.clone(),
         tick_stats_dir: args.tick_stats.clone(),
         leaderboard_file: args.leaderboard_file.clone(),
+        match_stats_file: args.match_stats.clone(),
         leaderboard: Mutex::new(leaderboard),
         leaderboard_dirty: AtomicBool::new(false),
         lobby: Mutex::new(Lobby { matchmaker: Matchmaker::new(), active: HashMap::new() }),
@@ -161,8 +164,13 @@ fn matchmaker_loop(server: &Arc<Server>) {
 
 // saving to leaderboard and allat
 fn saver_loop(server: &Server) {
+    let started = Instant::now();
+    let mut match_rows_written = 0;
     loop {
         thread::sleep(SAVE_INTERVAL);
+        if let Some(path) = &server.match_stats_file {
+            match_rows_written = append_match_stats(server, path, match_rows_written, started);
+        }
         if !server.leaderboard_dirty.swap(false, Ordering::AcqRel) {
             continue;
         }
@@ -172,6 +180,30 @@ fn saver_loop(server: &Server) {
         if let Err(e) = saved {
             eprintln!("could not save leaderboard: {e}");
             server.leaderboard_dirty.store(true, Ordering::Release); // retry next time
+        }
+    }
+}
+
+/// Appends the matches made since the last call to the match stats CSV.
+/// Returns how many rows have been written in total.
+fn append_match_stats(server: &Server, path: &Path, written: usize, started: Instant) -> usize {
+    let (rows, total) = {
+        let stats = server.match_stats.lock().unwrap();
+        (stats.csv_rows_since(written, started.elapsed().as_secs()), stats.len())
+    };
+    if total == written {
+        return written;
+    }
+    let appended = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(rows.as_bytes()));
+    match appended {
+        Ok(()) => total,
+        Err(e) => {
+            eprintln!("could not write match stats: {e}");
+            written
         }
     }
 }
