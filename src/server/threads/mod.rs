@@ -18,6 +18,7 @@ use crate::matchmaking::{Matchmaker, Pairing};
 use crate::protocol::Response;
 use crate::resources::{Config, Tetrominoes};
 use crate::session::GameSession;
+use crate::stats::MatchStats;
 
 use connection::handle_connection;
 use game::run_game;
@@ -42,6 +43,7 @@ struct Server {
     /// Set when the leaderboard changes; cleared by the saver thread.
     leaderboard_dirty: AtomicBool,
     lobby: Mutex<Lobby>,
+    match_stats: Mutex<MatchStats>,
     game_ids: GameIds,
 }
 
@@ -97,6 +99,7 @@ pub fn run(args: &ServerArgs) -> io::Result<()> {
         leaderboard: Mutex::new(leaderboard),
         leaderboard_dirty: AtomicBool::new(false),
         lobby: Mutex::new(Lobby { matchmaker: Matchmaker::new(), active: HashMap::new() }),
+        match_stats: Mutex::new(MatchStats::default()),
         game_ids: GameIds::new(),
     });
 

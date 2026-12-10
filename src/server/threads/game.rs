@@ -4,7 +4,7 @@ use std::thread;
 use std::time::Instant;
 
 use super::{Conn, GameLink, Server};
-use crate::matchmaking::Pairing;
+use crate::matchmaking::{Pairing, fun_score};
 use crate::protocol::Response;
 use crate::server::common::{TICK_PERIOD, outcome_for, write_game_files};
 use crate::session::{GameResult, GameSession};
@@ -15,7 +15,8 @@ pub(super) fn run_game(server: &Server, pair: Pairing, conns: [Arc<Conn>; 2]) {
     let game_id = server.game_ids.next();
     let seed: u64 = rand::random();
 
-    todo!("record `pair.wait` and the match's fun");
+    let score = fun_score(pair.p0.elo, pair.p1.elo);
+    server.match_stats.lock().unwrap().record(pair.wait, score);
 
     let session = match GameSession::new(
         server.config,
@@ -32,11 +33,16 @@ pub(super) fn run_game(server: &Server, pair: Pairing, conns: [Arc<Conn>; 2]) {
     };
 
     for (player, conn) in conns.iter().enumerate() {
-        *conn.game.lock().unwrap() = Some(GameLink { session: Arc::clone(&session), player });
+        *conn.game.lock().unwrap() = Some(GameLink {
+            session: Arc::clone(&session),
+            player,
+        });
     }
 
-    let mut recorder =
-        server.tick_stats_dir.as_ref().map(|_| TickRecorder::with_capacity(server.max_game_ticks));
+    let mut recorder = server
+        .tick_stats_dir
+        .as_ref()
+        .map(|_| TickRecorder::with_capacity(server.max_game_ticks));
     let result = play(&session, &conns, seed, recorder.as_mut());
 
     end_game(server, &names, &conns, Some(result));
@@ -90,7 +96,10 @@ fn play(
             }
         };
 
-        let frame = Response::Frame { tick: report.tick, actions: report.applied };
+        let frame = Response::Frame {
+            tick: report.tick,
+            actions: report.applied,
+        };
         for (player, conn) in conns.iter().enumerate() {
             if conn.send(&frame).is_err() {
                 return GameResult::Winner(1 - player);
@@ -104,7 +113,12 @@ fn play(
 }
 
 // frees both players, sends GAMEOVER, and updates the leaderboard
-fn end_game(server: &Server, names: &[String; 2], conns: &[Arc<Conn>; 2], result: Option<GameResult>) {
+fn end_game(
+    server: &Server,
+    names: &[String; 2],
+    conns: &[Arc<Conn>; 2],
+    result: Option<GameResult>,
+) {
     // free both players first, so a MATCHMAKE sent right after GAMEOVER works
     for conn in conns {
         *conn.game.lock().unwrap() = None;
@@ -122,6 +136,10 @@ fn end_game(server: &Server, names: &[String; 2], conns: &[Arc<Conn>; 2], result
         let _ = conn.send(&Response::GameOver(outcome_for(result, player)));
     }
 
-    server.leaderboard.lock().unwrap().record_result(&names[0], &names[1], result);
+    server
+        .leaderboard
+        .lock()
+        .unwrap()
+        .record_result(&names[0], &names[1], result);
     server.leaderboard_dirty.store(true, Ordering::Release);
 }
