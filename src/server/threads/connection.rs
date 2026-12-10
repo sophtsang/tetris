@@ -29,7 +29,10 @@ pub(super) fn handle_connection(server: &Server, stream: TcpStream) -> io::Resul
     conn.closed.store(true, Ordering::Release);
     if let Some(name) = active {
         let mut lobby = server.lobby.lock().unwrap();
-        let ours = lobby.active.get(&name).is_some_and(|c| Arc::ptr_eq(c, &conn));
+        let ours = lobby
+            .active
+            .get(&name)
+            .is_some_and(|c| Arc::ptr_eq(c, &conn));
         // only still in `matchmaker` if no game was made yet; a game thread
         // cleans up its own players
         if ours && lobby.matchmaker.remove(&name) {
@@ -56,10 +59,16 @@ fn read_requests(
 
         match Request::parse(line) {
             Ok(Request::Input(action)) => {
-                // INPUT outside a game is not valid; inside, store it
+                // Technically a client could answer the last frame before seeing a GAMEOVER.
                 let game = conn.game.lock().unwrap();
                 match game.as_ref() {
-                    Some(link) => link.session.lock().unwrap().submit_input(link.player, action),
+                    Some(link) => link
+                        .session
+                        .lock()
+                        .unwrap()
+                        .submit_input(link.player, action),
+                    None if active.is_some() => {}
+                    // Input sent without game being started
                     None => {
                         drop(game);
                         conn.send(&Response::Err)?;
@@ -116,9 +125,9 @@ fn matchmake(
     }
     let mut lobby = server.lobby.lock().unwrap();
     // this connection is already queued or playing under some name
-    let busy = active.as_ref().is_some_and(|prev| {
-        lobby.active.get(prev).is_some_and(|c| Arc::ptr_eq(c, conn))
-    });
+    let busy = active
+        .as_ref()
+        .is_some_and(|prev| lobby.active.get(prev).is_some_and(|c| Arc::ptr_eq(c, conn)));
     // or this username is queued or playing
     if busy || lobby.active.contains_key(&name) {
         return Response::Err;
@@ -131,7 +140,12 @@ fn matchmake(
 // queues a reserved username into the matchmaking queue
 fn enqueue(server: &Server, name: &str) {
     // elo read before taking the lobby lock: the two locks are never nested
-    let elo = server.leaderboard.lock().unwrap().elo(name).unwrap_or_default();
+    let elo = server
+        .leaderboard
+        .lock()
+        .unwrap()
+        .elo(name)
+        .unwrap_or_default();
     let mut lobby = server.lobby.lock().unwrap();
     lobby.matchmaker.enqueue(QueuedBot {
         username: name.to_string(),
