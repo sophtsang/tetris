@@ -67,8 +67,10 @@ vm_ssh "$SERVER_VM" "
 
 local_dir="../results/$name"
 mkdir -p "$local_dir"
-vm_ssh "$SERVER_VM" "cd $REMOTE_DIR && tar -czf ~/$name.tgz $remote"
-gc compute scp --zone "$ZONE" "$SERVER_VM:$name.tgz" "$local_dir/server.tgz"
+# streamed rather than written next to the results, since a 30-minute run can fill most of the disk
+vm_ssh "$SERVER_VM" "cd $REMOTE_DIR && tar -czf - $remote" > "$local_dir/server.tgz"
+gzip -t "$local_dir/server.tgz"
+vm_ssh "$SERVER_VM" "rm -rf $REMOTE_DIR/$remote"
 for vm in "${CLIENT_VMS[@]}"; do
     gc compute scp --zone "$ZONE" "$vm:$REMOTE_DIR/$remote/load-*" "$local_dir/"
 done
