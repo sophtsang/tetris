@@ -139,6 +139,26 @@ At $N \geq 3000$, the server is the bottleneck, not the client: the server's CPU
 
 Thus, the multi-threaded server can take a maximum load of about $N = 2500$, and following the spec, we use double that, $N = 5000$, as the upper bound for the 30-minute runs. These short runs keep almost every bot active (a game lasts about $47 \ s$), so they are a heavier load than the $80\%$ active target of the 30-minute runs.
 
+### 30-minute runs: multi-threaded server
+We then ran ```gce/run-test.sh threads <N> 1800 --bots random-bot:<N/4 - 1>,good-bot:1``` for $N = 10, 100, 500, 1000, 2000, 2500$ (```random-bot:1,good-bot:1``` for $N = 10$), on the same testbed. The bots were active $78.4\%$ to $80.9\%$ of the time, close to the $80\%$ target, and no run had client errors. We did not run $N = 5000$: a 30-minute run writes around $48 \ KB$ of traces and tick offsets per game, or around $1.8 \ GB$ at $N = 2500$, and the server VM's $10 \ GB$ disk did not have room for the estimated $2.5$ to $4.5 \ GB$ of $N = 5000$.
+
+| $N$ | Games | Server CPU mean | Server memory | p99 / max tick lateness | Ticks $> 1 \ ms$ late | Ticks $> 16.7 \ ms$ late | p50 / p99 queue time | Fun mean |
+|---|---|---|---|---|---|---|---|---|
+| 10 | 413 | $0.5\%$ | $3.2 \ MB$ | $0.02$ / $3 \ ms$ | $0.007\%$ | $0\%$ | $0.46$ / $11.6 \ s$ | $0.81$ |
+| 100 | 1657 | $3.7\%$ | $11.5 \ MB$ | $0.04$ / $4 \ ms$ | $0.005\%$ | $0\%$ | $0.09$ / $5.3 \ s$ | $0.89$ |
+| 500 | 7533 | $28.5\%$ | $40.3 \ MB$ | $0.05$ / $2 \ ms$ | $0.006\%$ | $0\%$ | $0.02$ / $2.2 \ s$ | $0.92$ |
+| 1000 | 14824 | $61.8\%$ | $78.2 \ MB$ | $0.07$ / $28 \ ms$ | $0.05\%$ | $0\%$ | $0.01$ / $1.2 \ s$ | $0.93$ |
+| 2000 | 29581 | $128.5\%$ | $155.1 \ MB$ | $1.49$ / $383 \ ms$ | $1.47\%$ | $0.16\%$ | $0.01$ / $0.7 \ s$ | $0.93$ |
+| 2500 | 36884 | $174.5\%$ | $192.8 \ MB$ | $15.06$ / $4440 \ ms$ | $19.60\%$ | $0.76\%$ | $0.01$ / $1.0 \ s$ | $0.93$ |
+
+Up to $N = 1000$, the multi-threaded server keeps every tick on time (p99 lateness under $0.1 \ ms$, no tick more than a full tick late), and memory grows linearly at around $78 \ KB$ per bot, since each bot adds a connection thread and half of a game thread. CPU grows faster than linearly, from $28.5\%$ at $N = 500$ to $61.8\%$ at $N = 1000$ and $128.5\%$ at $N = 2000$, as the scheduler has to switch between more and more threads that each wake up every $16.67 \ ms$. At $N = 2000$, a small fraction of ticks are late, and at $N = 2500$, the server is at $175\%$ of its $200\%$ CPU and $19.6\%$ of ticks are more than $1 \ ms$ late, with the worst over $4 \ s$ late.
+
+The 30-minute run at $N = 2500$ is noticeably worse than the 120-second run at the same $N$ (p99 lateness of $15.06 \ ms$ versus $5.34 \ ms$), even though fewer bots are active at a time. Over 30 minutes, the server spends much longer at its peak load, so the occasional bursts that push it over its CPU limit happen more often. Thus, for sustained load, the multi-threaded server's maximum load is between $N = 2000$ and $N = 2500$.
+
+Queue times are longest at small $N$: at $N = 10$, only around 2 bots are idle at any time, so a bot often waits for the Elo window to widen until another bot finishes its game. As $N$ grows, there are more bots of similar Elo in the queue, so the median queue time falls to around $10 \ ms$, about one matchmaker round, and fun increases from $0.81$ to $0.93$.
+
+Peaks of server CPU above $200\%$ in ```pidstat```'s output (up to $658\%$ at $N = 2500$) are artifacts of late samples, as in the upper-bound sweep, so we only report the mean.
+
 ## 5. Analysis
 
 ## 6. Optimizations
