@@ -50,6 +50,33 @@ We did not parallelize matchmaking. ```take_pairs``` is $O(n \log n)$ in the que
 
 Each socket sets ```TCP_NODELAY```, as every ```FRAME``` is a small message that should be sent immediately, and a write timeout of $2 \ s$, so a client that stops reading counts as disconnected instead of blocking its game thread forever. A client that disconnects during a game loses it; one that disconnects while queued is removed from the queue.
 
+#### Multi-process server
+The multi-process server ([```multi_process```](src/server/multi_process.rs)) has one parent process for registration, the leaderboard and matchmaking, and one child process per game. No process uses more than one thread.
+
+Without threads, the parent cannot block on each client's socket, so it is a single-threaded event loop around ```poll```. Every socket is non-blocking, and on every wake-up the parent:
+1) Accepts new connections.
+2) Reads from every client that is not in a game, and handles each complete line as the other servers do. Replies are added to the connection's output buffer and written as far as the socket allows, and the rest is written once ```poll``` reports the socket writable again.
+3) Every $10 \ ms$, calls ```Matchmaker::take_pairs``` and starts a game process for each pair.
+4) Every second, saves the leaderboard and appends the match stats.
+
+Since the parent is the only process that touches the leaderboard and the queue, they need no locks at all: the event loop handles one event at a time, so ```record_result``` updating both bots is never seen half-done.
+
+A game process is started by running the server binary again (```std::env::current_exe()```) with the hidden flags ```--game-session --game-id <id> --seed <seed>```, so it shows up as ```tetris-server``` for ```measure.sh``` and ```pidstat```. The two players' sockets are passed to it as file descriptors 3 and 4, with ```dup2``` between ```fork``` and ```exec``` (```CommandExt::pre_exec```). The game process then talks to both clients directly: it sends ```GAME_START```, runs the same absolute-deadline tick loop as the other servers, and at the start of every tick reads every ```INPUT``` that has arrived since the last one from both sockets (non-blocking) before calling ```GameSession::tick()```. At the end, it sends ```GAMEOVER```, prints ```RESULT <0|1|draw>``` to its stdout, and then writes the game's trace and tick stats.
+
+While a client is in a game, the parent does not read its socket, so the two processes never compete for its bytes. The parent reads every game process's stdout through a pipe in the same ```poll``` loop, and as soon as the ```RESULT``` line arrives, it updates the leaderboard and starts reading both players' sockets again, so a ```MATCHMAKE``` sent right after ```GAMEOVER``` is only read once the result is recorded. The parent reaps the game process once its stdout closes.
+
+We report results back through the game process's stdout because the parent already needs one fd per game to know when it ends, and a pipe gives both the result and the end of the process (end of file) in one place that ```poll``` can wait on. A socket would work the same way but needs an address, and a shared file would need polling. Handing the clients' sockets to the game process, rather than having the parent forward every ```INPUT``` and ```FRAME``` through a pipe, means the parent does no work per tick, so it only handles registration, leaderboards and matchmaking, no matter how many games are running.
+
+#### Async server
+The async server ([```async_server```](src/server/async_server.rs)) has the same structure as the multi-threaded server, but every thread is a ```tokio``` task on the default multi-threaded runtime, which runs all tasks on one worker thread per CPU:
+1) One task per connection reads lines with ```AsyncBufReadExt::read_line```, and a second task per connection writes the lines queued for it to the socket.
+2) One task per game sleeps until each tick's absolute deadline with ```tokio::time::sleep_until```, then ticks the game and queues a ```FRAME``` for both players.
+3) One matchmaker task runs every $10 \ ms$, and one saver task runs every second.
+
+The shared state and its ```std::sync::Mutex```es are the same as in the multi-threaded server. Every lock is held only for a few operations and never across an ```.await```, so a task never blocks a worker thread while waiting for another task. Instead of a per-connection writer lock, each connection has a bounded channel (```tokio::sync::mpsc```) of 256 lines to its writer task, so a game task never waits on a socket: ```try_send``` either queues the line or fails if the client has stopped reading (about $4 \ s$ of ```FRAME```s behind), which counts as a disconnect, like the multi-threaded server's write timeout. File writes (traces, tick stats, the leaderboard and match stats) block, so they run on tokio's blocking thread pool with ```spawn_blocking``` instead of on the worker threads.
+
+Tokio's timers have a resolution of $1 \ ms$, so ```sleep_until``` can wake a task up to $1 \ ms$ after the tick's deadline. On a laptop, $5.3\%$ of the async server's ticks were more than $1 \ ms$ late with only 40 bots, compared to $0.7\%$ for the multi-process server, so the async server's tick lateness has a floor of about $1 \ ms$ that does not come from load.
+
 ### [```load_generator```](src/bin/load-generator.rs)
 The ```load_generator``` module contains logic for whatever ```load-generator``` needs: a load generator for part 5. It runs ```N``` bots concurrently against a server for a fixed duration, where each bot registers, queues, plays, waits a random delay, and queues again.
 
