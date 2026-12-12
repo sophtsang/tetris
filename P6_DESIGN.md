@@ -9,16 +9,46 @@ The ```tetris``` module contains the Tetris code that was implemented in P5.
 ### [```client```](src/client.rs)
 The ```client``` module contains logic for whatever ```tetris-client``` needs: a thin wrapper around the tetris bot which registers with a server, requests to play a game with another bot, and then plays the game for real over the network.
 
-Ig replaces the P5 in-process harness with one that exchanges the bot's moves with the server over TCP.
+It replaces the P5 in-process harness with one that exchanges the bot's moves with the server over TCP. After ```GAME_START```, the bot is built from ```config.with_seed(seed)``` (```bot_from_config```), so its own copy of both games spawns the same pieces as the server's. Every ```FRAME``` is passed to ```update_with``` with the bot's own action first, swapping the two actions if the bot is player 1, as the P5 bots expect.
+
+The client sets ```TCP_NODELAY``` on its socket. Without it, Nagle's algorithm holds each ```INPUT``` until the server acknowledges the previous one, and that acknowledgement only arrives with the next ```FRAME```. Thus, every move reached the server just after the tick it was chosen for and was applied one tick late, even though the bot answered each ```FRAME``` within $3$ to $6 \ ms$. A bot that always acts on a state that is one tick old keeps overshooting, which showed up in the traces as long ```LRLRLR...``` runs, and the ```good-bot``` lost every game to ```random-bot``` (see Multiplayer Bot).
 
 ### [```server```](src/server/mod.rs)
 The ```server``` module contains logic for whatever ```tetris-server``` needs: a server which keeps track of registered bots (and their win/loss/tie/elo), matchmakes waiting bots against each other, runs every game session, and keeps a leaderboard.
 
 The three concurrency paradigms are:
 1) [```multi_process```](src/server/multi_process.rs)
-2) [```multi_threaded```](src/server/threads.rs)
+2) [```threads```](src/server/threads/mod.rs)
 3) [```async_server```](src/server/async_server.rs)
-and all three servers drive the same ```GameSession::tick()``` and share the same ```Leaderboard``` and ```Matchmaker```.
+and all three servers drive the same ```GameSession::tick()``` and share the same ```Leaderboard``` and ```Matchmaker```. Code that does not depend on the paradigm lives in [```common```](src/server/common.rs): the tick period ```TICK_PERIOD``` $= \frac{1}{60} \ s$ (kept in nanoseconds), unique game ids of the form ```<server start time>-<counter>```, and ```write_game_files```, which writes a finished game's trace and tick stats.
+
+#### Multi-threaded server
+The multi-threaded server ([```threads```](src/server/threads/mod.rs)) uses one thread per connection and one thread per game, plus one matchmaker thread and one saver thread:
+1) **Connection threads** ([```connection.rs```](src/server/threads/connection.rs)): the main thread accepts connections and spawns one thread per client, which blocks on reading lines and answers ```REGISTER```, ```LEADERBOARD``` and ```MATCHMAKE``` itself. An ```INPUT``` is stored straight into the game's ```GameSession``` with ```submit_input```.
+2) **Game threads** ([```game.rs```](src/server/threads/game.rs)): the matchmaker spawns one thread per game, which sends ```GAME_START``` to both players and runs the tick loop. Tick ```k``` is scheduled at the absolute deadline ```start + k * TICK_PERIOD```, rather than ```TICK_PERIOD``` after the previous tick, so a late tick does not push back every later tick. On each tick, the thread records the tick's timestamp, calls ```GameSession::tick()``` (which applies whatever input each player has submitted, or ```E```), and writes the ```FRAME``` to both players. The game thread never waits for a client.
+3) **Matchmaker thread**: every $10 \ ms$, it takes the pairs ```Matchmaker::take_pairs``` chooses and spawns a game thread for each pair, after releasing the lobby lock.
+4) **Saver thread**: every second, it appends new rows to the match stats CSV and, if the leaderboard changed, saves it to disk. The leaderboard is serialized under its lock but written after releasing it, so slow disk writes never block a game from recording its result.
+
+Thus, a server with ```N``` connected bots runs about $N + \frac{N}{2} + 3$ threads ($1503$ at $N = 1000$). We chose one thread per game over a thread pool because each game has to wake up every $16.67 \ ms$ at its own deadline: a blocking ```sleep``` per game is simple and keeps every game's timing independent, at the cost of a stack and a context switch per game per tick, which our results show is the bottleneck past $N = 2000$.
+
+The shared state is one ```Server``` struct behind an ```Arc```, with the following synchronization:
+
+| state | protected by | used by |
+|---|---|---|
+| ```Leaderboard``` | ```Mutex``` | connection threads (register, leaderboard, Elo when queuing), game threads (result), saver thread |
+| ```Lobby```: the ```Matchmaker``` queue and a map from username to its connection | ```Mutex``` | connection threads (matchmake, disconnect), matchmaker thread, game threads (freeing both players) |
+| a connection's socket writer | ```Mutex``` per connection | its connection thread (replies) and its game thread (```GAME_START```, ```FRAME```, ```GAMEOVER```), so lines never interleave |
+| a connection's current game | ```Mutex<Option<GameLink>>``` per connection | the connection thread routes ```INPUT``` to the game's ```GameSession```, which is behind its own ```Mutex``` |
+| leaderboard changed, connection closed | ```AtomicBool``` | a flag that does not need to be read together with any other state |
+| next game id | ```AtomicU64``` | ```fetch_add``` gives every game thread a unique id without a lock |
+
+No thread ever holds two of these locks at once, except a connection's game lock followed by that game's ```GameSession``` lock, always in that order, so the server cannot deadlock. For example, a bot's Elo is read from the leaderboard and released before the lobby lock is taken to queue it. We did not use semaphores or barriers, since no thread waits for a fixed number of others: game threads only wait for their own deadline.
+
+The leaderboard stays consistent because ```record_result``` updates both bots' records in one call under the leaderboard lock, so a ```LEADERBOARD``` request sees either both ratings before a game or both after. It is saved by writing a temporary file and renaming it over the old one, so a crash during a save never leaves a half-written leaderboard.
+
+We did not parallelize matchmaking. ```take_pairs``` is $O(n \log n)$ in the queue length and runs once every $10 \ ms$ on a queue that typically holds a few dozen bots, which is negligible next to the game threads, and a single matchmaker sees the whole queue at once, so it can pick the best pairs globally.
+
+Each socket sets ```TCP_NODELAY```, as every ```FRAME``` is a small message that should be sent immediately, and a write timeout of $2 \ s$, so a client that stops reading counts as disconnected instead of blocking its game thread forever. A client that disconnects during a game loses it; one that disconnects while queued is removed from the queue.
 
 ### [```load_generator```](src/bin/load-generator.rs)
 The ```load_generator``` module contains logic for whatever ```load-generator``` needs: a load generator for part 5. It runs ```N``` bots concurrently against a server for a fixed duration, where each bot registers, queues, plays, waits a random delay, and queues again.
@@ -37,16 +67,29 @@ The bots are chosen with ```--bots```, a comma separated list where each bot has
 The ```protocol``` module contains the transport and message protocol thing. Every message is one ASCII line ending in `\n`, with fields separated by a single space. Both the client and all three servers use only this module to read and write lines, so the format lives in one place.
 
 ### [```matchmaking```](src/matchmaking.rs)
-The ```matchmaking``` module contains the matchmaking queue. 
-_Part 5 requires something better than plain FIFO that balances queue time against "fun" (for example, match close Elo first and widen the allowed Elo gap the longer a bot waits)._
+The ```matchmaking``` module contains the matchmaking queue. Each queued bot is stored as a ```QueuedBot``` with its username, its Elo when it queued, and the time it queued.
+
+We define the fun of a match as $fun = 1 - 2 \times |E - 0.5|$, where $E$ is the Elo expected score of one player against the other (```fun_score```). A match between two bots of equal Elo, where both have a $50\%$ chance of winning, has $fun = 1$, and a match that one bot is certain to win has $fun = 0$. This follows the idea that a game is most fun when either player could win, and it is symmetric in the two players.
+
+A FIFO queue minimizes queue times but ignores fun, while only matching bots of nearly equal Elo maximizes fun but can leave bots with unusual Elos waiting forever. Our ```take_pairs``` balances the two by giving every bot an Elo window that widens the longer it waits:
+$$allowed\_gap = 50 + 25 \times seconds\_waited$$
+On every call:
+1) The queue is sorted by Elo, and a doubly linked list over this order keeps track of which bots are still unmatched.
+2) Bots are visited from the one that has waited longest to the one that has waited least. Each unmatched bot looks at its closest unmatched neighbour in Elo (on either side), and the two are paired if their Elo gap is at most the larger of their two windows. Both are then removed from the linked list.
+3) Bots that were not paired stay in the queue, and their windows keep widening.
+
+So a bot is first matched with bots of about the same Elo, and after waiting $s$ seconds it accepts any bot within $50 + 25s$ Elo, e.g. any bot within $300$ Elo after $10 \ s$. Visiting the longest waiting bots first means they get the first pick, and using the larger of the two windows means a bot that has waited a long time can also be matched with a bot that just queued. Sorting is $O(n \log n)$ and each bot is then visited once with $O(1)$ work for its neighbours.
 
 The algorithm is plain data with no locking, so all three servers can share it and wrap it in their own synchronization.
 
 ### [```leaderboard```](src/leaderboard.rs)
 The ```leaderboard``` module contains registered bots and their records. Saved to disk so it survives restarts.
 
-Both players' ratings change in one call (`record_result`), so a
-`LEADERBOARD` request never sees one bot updated and the other not. Each server mode chooses how to protect this (mutex, single owner process, tokio lock or actor task).
+Every bot starts with an Elo of $1000$. After a game, both bots' Elos are updated with $K = 32$: $elo' = elo + K \times (score - E)$, where $score$ is $1$, $0.5$ or $0$ for a win, draw or loss, and $E = \frac{1}{1 + 10^{(elo_{opponent} - elo) / 400}}$. Both expected scores are computed from the old Elos before either is updated.
+
+Both players' ratings change in one call (```record_result```), so a ```LEADERBOARD``` request never sees one bot updated and the other not. Each server mode chooses how to protect this (mutex, single owner process, tokio lock or actor task). Leaderboard rows are sorted by Elo, with ties broken by username.
+
+The leaderboard is saved as JSON to ```--leaderboard-file``` and loaded when the server starts (a missing file means an empty leaderboard). JSON is easy to read and debug, and it is only written about once a second, so its size and speed do not matter. ```serde_json```'s ```float_roundtrip``` feature is enabled so that Elos are read back exactly as they were written.
 
 ### [```session```](src/session.rs)
 The ```session``` module contains logic for one game between two players, independent of how it is scheduled.
@@ -88,12 +131,14 @@ If the client VM saturates first (client errors and an active fraction well belo
 
 ## 3. Methodology
 ### Workload: choice of load bots
-Our first runs on the testbed used only ```good-bot```s. With just $N = 10$ ```good-bot```s, the client VM's ```load-generator``` used a mean of $161\%$ CPU out of $200\%$ (2 vCPUs), while the server used $0.3\%$. Every ```good-bot``` replans its moves with a parallel search, and 10 of them sharing 2 vCPUs often miss the $16.67 \ ms$ tick: their ```INPUT``` arrives after the server has ticked, so ```E``` is applied instead, as the protocol intends. When the applied action does not match its plan, the bot discards the plan and replans, which shows up in the traces as long ```RLRLRL...``` runs, and the bot tops out much sooner. We reproduced this on a laptop by pinning ```load-generator``` to 2 CPUs with ```taskset```:
+Our first runs on the testbed used only ```good-bot```s. With just $N = 10$ ```good-bot```s, the client VM's ```load-generator``` used a mean of $161\%$ CPU out of $200\%$ (2 vCPUs), while the server used $0.3\%$. These runs were made before we fixed the client's missing ```TCP_NODELAY``` (see ```client```), which made every ```good-bot``` replan on almost every tick. After the fix, we measured the same workload again on a laptop, running the server and $N = 10$ ```good-bot```s for $60 \ s$, once with ```load-generator``` on all 22 CPUs and once pinned to 2 CPUs with ```taskset```, the same as a client VM:
 
-| ```load-generator``` CPUs | Games | Median game length | Fraction of applied actions that are ```E``` |
-|---|---|---|---|
-| all 22 | 13 | 616 ticks | $0.2\%$ |
-| 2 (same as a client VM) | 27 | 258 ticks | $24.6\%$ |
+| ```load-generator``` CPUs | CPU used | Games | Median game length | Fraction of applied actions that are ```E``` |
+|---|---|---|---|---|
+| all 22 | $226\%$ | 9 | 1437 ticks | $0.03\%$ |
+| 2 (same as a client VM) | $131\%$ of $200\%$ | 28 | 250 ticks | $37.2\%$ |
+
+Every ```good-bot``` plans each piece with a parallel search, and 10 of them sharing 2 CPUs often miss the $16.67 \ ms$ tick: their ```INPUT``` arrives after the server has ticked, so ```E``` is applied instead, as the protocol intends. When the applied action does not match its plan, the bot discards the plan and searches again, which costs even more CPU, so the bot falls further behind and tops out much sooner.
 
 Thus, a client VM saturates at around a dozen ```good-bot```s, long before the server does, and ```good-bot```s alone cannot load the server enough to find its upper bound. However, the server's work per tick is the same regardless of which inputs the bots send: it ticks both games at 60 Hz, applies two actions and sends two ```FRAME```s. So we load the server mostly with the cheap ```random-bot```, and mix in about 4 ```good-bot```s per client VM so that Elo and fun are not completely flat. A ```random-bot``` game lasts about $47 \ s$, which keeps the rate of new matches realistic. We also simulated cheaper alternatives: a bot that only sends ```E``` lasts a median of $2545$ ticks, similar to ```random-bot```, while random moves including hard drops end a game in a median of $82$ ticks, which would turn the workload into mostly matchmaking churn.
 
@@ -108,7 +153,20 @@ Each tick timestamp $t_k$ is taken with ```std::time::Instant```, which is monot
 
 Tick timestamps are kept in memory via one ```Vec<u32>``` per game, which stores the offset of each tick from $t_0$ in microseconds. The ```Vec``` is preallocated with capacity ```max_game_ticks``` to prevent reallocation of memory mid-game. The choice of using a ```Vec``` over a histogram was due to the easy translation from ```Vec``` elements to per-tick lines format required by ```--tick-stats```. A ```u32``` holds about 71 minutes of offsets and is exceedingly capable of storing the offsets of a 5-minute game. Such offsets are pushed per tick into the ```Vec``` only if the ```--tick-stats``` flag is passed. Intervals and lateness are computed and written to disk only after the game ends.
 
-At 4 bytes per tick, a full 18000-tick game uses around $72 \ KB$ for its tick offsets, which counts towards the server's own memory usage. Thus, memory measurements should be run without ```--tick-stats```, or account for this overhead.
+At 4 bytes per tick, a full 18000-tick game uses around $72 \ KB$ for its tick offsets, which counts towards the server's own memory usage. All of our runs used ```--tick-stats```, so their memory includes this overhead. Only the pages of the ```Vec``` that have been written count towards PSS, which is about $11 \ KB$ for a $2848$-tick ```random-bot``` game, but pages reused from earlier allocations may already count in full. Thus, at $N = 2500$, with around 1250 games at a time, the tick offsets account for between $14$ and $90 \ MB$ of the server's $193 \ MB$, and memory measurements without ```--tick-stats``` would be lower by that much.
+
+### Memory
+The server's memory is sampled every second by [```measure.sh```](gce/measure.sh), which runs on the server VM next to ```tetris-server```. For every process named ```tetris-server```, it reads ```Rss``` and ```Pss``` from ```/proc/<pid>/smaps_rollup``` and the thread count from ```/proc/<pid>/status```, and appends their sums over all processes to ```memory.csv```. We report the peak summed PSS of each run.
+
+RSS counts every page a process has in memory, including pages it shares with other processes, such as the pages of the ```tetris-server``` binary and shared libraries. Summing RSS over processes therefore counts a shared page once per process. PSS (proportional set size) splits each shared page evenly between the processes that share it, so summing PSS over all processes counts every page exactly once. For the multi-threaded and async servers, which are one process, PSS and RSS differ only by the shared library pages (e.g. $78.2$ and $79.9 \ MB$ at $N = 1000$). For the multi-process server, summed PSS is the fair total, as the main process and every game process share the same binary and libraries. Because ```measure.sh``` finds processes by name, every game process must also be named ```tetris-server``` (see Setup).
+
+Reading ```smaps_rollup``` walks every memory mapping of the process, which includes one stack per thread. Under heavy load ($N \geq 3000$), this competes with the saturated server for CPU, and samples were taken only about every $10 \ s$ instead of every second. The peaks we report may therefore miss short spikes.
+
+### CPU utilization
+CPU is recorded by ```pidstat -h -u -r -C tetris-server 1```, which prints the CPU usage of every ```tetris-server``` process once a second. ```analyze.py``` sums the processes for each second, so the multi-process server's total includes every game process, and reports the mean and peak over the run, out of $200\%$ for the 2 vCPUs. The client VM's ```load-generator``` is recorded the same way, to check that the clients are not the bottleneck. When the server is saturated, ```pidstat``` itself is starved of CPU and some of its samples cover more than one second, which shows up as peaks above $200\%$. We therefore only use the mean for saturated runs.
+
+### Queue times and fun
+When ```take_pairs``` pairs two bots, the server records how long each of them waited in the queue and the match's fun score in ```MatchStats```. These stay in memory, and the server's saver thread appends the new rows to ```--match-stats <file>``` once a second, as ```<time_s>,<queue_us_p0>,<queue_us_p1>,<fun>```. ```analyze.py``` reports the median and p99 queue time over both players of every match, and the mean fun. A bot's queue time is measured from when it is added to the queue (after ```QUEUING``` is sent) to when it is paired, so it does not include the network round trip.
 
 ### Sanity Check: Multi-Threaded Server
 To check that the measurements work, we ran ```--tick-stats``` on a single game of two good-bots on the multi-threaded server with a 1200-tick limit. This was run on localhost on a laptop (WSL), not on the Google Cloud Compute Engine and not under load, so these values are not load results. The outputs are as follows:
@@ -159,10 +217,43 @@ Queue times are longest at small $N$: at $N = 10$, only around 2 bots are idle a
 
 Peaks of server CPU above $200\%$ in ```pidstat```'s output (up to $658\%$ at $N = 2500$) are artifacts of late samples, as in the upper-bound sweep, so we only report the mean.
 
+All of the runs above were made before we fixed the client's missing ```TCP_NODELAY``` (see ```client```), so the 4 ```good-bot```s in each run lost most of their games and ended at the bottom of the leaderboard (Elo $540$ to $911$). This does not change the server's measurements, since the server does the same work on every tick whatever the inputs are, and the ```good-bot```s make up at most $0.2\%$ of the bots for $N \geq 2000$. The mean fun is mostly from ```random-bot``` against ```random-bot``` matches, whose Elos spread out only through chance (see Multiplayer Bot).
+
 ## 5. Analysis
 
 ## 6. Optimizations
 
 ## 7. Multiplayer Bot
+### Changes since P5
+The ```good-bot```'s search is unchanged from P5 (see the P5 design document): it searches every placement of the current piece and the next piece (```DEPTH = 1```) in parallel with Rayon, plans once per piece, and replans whenever the applied action does not match its plan. We made the following changes for P6:
+1) ```MultiplayerPlacementBot::from_config``` builds the bot from an already loaded config, which the client reseeds with the seed from ```GAME_START```, so the bot's copy of both games spawns the same pieces as the server's.
+2) ```random-bot``` (```RandomBot```) plays a uniformly random move out of ```C```, ```W```, ```L```, ```R```, ```D``` and ```E``` every tick using a xorshift generator. It never hard drops and does no search, so it uses almost no CPU, and its games last about $2848$ ticks ($47 \ s$) before a player tops out. It is the bulk of the Part 5 workload (see Methodology).
+3) ```bot_from_config``` and ```BOT_NAMES``` look up the three bots (```good-bot```, ```bad-bot```, ```random-bot```) by name for ```tetris-client``` and ```load-generator```.
+
+The biggest improvement to how the ```good-bot``` plays over the network came from the client, not the bot: setting ```TCP_NODELAY``` (see ```client```). Before this fix, every move was applied one tick late and the ```good-bot``` lost every game to ```random-bot```.
+
+### Do stronger bots always beat weaker bots?
+We played every pair of bots against each other on a laptop for $240 \ s$, with one server and ```load-generator --n 2```, so the same two bots play each other again and again, before and after the client fix:
+
+| match | games | result | median game length |
+|---|---|---|---|
+| ```good-bot``` vs ```bad-bot``` | 29 | 29 wins, 0 losses | 12 ticks |
+| ```random-bot``` vs ```bad-bot``` | 29 | 29 wins, 0 losses | 12 ticks |
+| ```good-bot``` vs ```random-bot``` | 14 | 12 wins, 2 losses | 858 ticks |
+| ```good-bot``` vs ```good-bot``` | 9 | 8 draws, 1 win | 1553 ticks |
+| ```good-bot``` vs ```random-bot```, before the fix | 17 | 0 wins, 17 losses | 752 ticks |
+| ```good-bot``` vs ```good-bot```, before the fix | 22 | 22 draws | 825 ticks |
+
+```bad-bot``` hard drops every piece and tops out after about 12 ticks, before any other bot can, so it always loses. ```good-bot``` usually beats ```random-bot```, but not always: in 2 of 14 games, the ```good-bot``` topped out first. ```random-bot``` never clears a line and never sends garbage, so these losses come from the ```good-bot```'s own board, as its ```DEPTH = 1``` search only judges the board after the next piece and can still build up holes.
+
+Two ```good-bot```s almost always draw. Both players get the same seed and so the same pieces, and the ```good-bot``` is deterministic, so two ```good-bot```s make exactly the same moves and top out on the same tick. Only a move that misses its tick (and becomes ```E```) on one side breaks the symmetry, which decided the 1 game that was not a draw. Thus, between bots of similar strength, the result is decided by timing rather than skill, and a "slightly weaker" bot would beat a stronger one whenever the stronger one falls behind.
+
+### Is Elo a good fit?
+Elo assumes that the chance of one player beating another depends only on the difference in their ratings. This does not fit our bots well:
+1) **Results between different bots are nearly certain.** ```good-bot``` beat ```bad-bot``` 29 times out of 29, so the gap between them keeps growing by up to $K = 32$ per game (to $1198$ against $802$ after 29 games) and would grow forever, as Elo has no notion of a result being certain.
+2) **Identical bots spread out by chance.** In our 30-minute runs, every ```random-bot``` plays the same way, but after about 29 games each, their Elos spread out with a standard deviation of around $80$ (from $731$ to $1258$ at $N = 2000$), purely from wins and losses by chance. Our matchmaking then treats this noise as differences in skill.
+3) **Draws are common.** Two equal ```good-bot```s draw almost every game, which Elo handles ($score = 0.5$), but it makes ratings between similar strong bots move very little.
+
+A system that also tracks how certain each rating is, such as Glicko or TrueSkill, would fit better: a new bot's rating would move quickly and then settle as it plays more games, rather than every game moving the rating by up to $K = 32$, so chance results between identical bots would spread their ratings much less.
 
 ## 8. Conclusion
