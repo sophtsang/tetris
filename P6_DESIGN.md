@@ -20,6 +20,7 @@ The three concurrency paradigms are:
 1) [```multi_process```](src/server/multi_process.rs)
 2) [```threads```](src/server/threads/mod.rs)
 3) [```async_server```](src/server/async_server.rs)
+
 and all three servers drive the same ```GameSession::tick()``` and share the same ```Leaderboard``` and ```Matchmaker```. Code that does not depend on the paradigm lives in [```common```](src/server/common.rs): the tick period ```TICK_PERIOD``` $= \frac{1}{60} \ s$ (kept in nanoseconds), unique game ids of the form ```<server start time>-<counter>```, and ```write_game_files```, which writes a finished game's trace and tick stats.
 
 #### Multi-threaded server
@@ -51,31 +52,24 @@ We did not parallelize matchmaking. ```take_pairs``` is $O(n \log n)$ in the que
 Each socket sets ```TCP_NODELAY```, as every ```FRAME``` is a small message that should be sent immediately, and a write timeout of $2 \ s$, so a client that stops reading counts as disconnected instead of blocking its game thread forever. A client that disconnects during a game loses it; one that disconnects while queued is removed from the queue.
 
 #### Multi-process server
-The multi-process server ([```multi_process```](src/server/multi_process.rs)) has one parent process for registration, the leaderboard and matchmaking, and one child process per game. No process uses more than one thread.
 
-Without threads, the parent cannot block on each client's socket, so it is a single-threaded event loop around ```poll```. Every socket is non-blocking, and on every wake-up the parent:
-1) Accepts new connections.
-2) Reads from every client that is not in a game, and handles each complete line as the other servers do. Replies are added to the connection's output buffer and written as far as the socket allows, and the rest is written once ```poll``` reports the socket writable again.
-3) Every $10 \ ms$, calls ```Matchmaker::take_pairs``` and starts a game process for each pair.
-4) Every second, saves the leaderboard and appends the match stats.
-
-Since the parent is the only process that touches the leaderboard and the queue, they need no locks at all: the event loop handles one event at a time, so ```record_result``` updating both bots is never seen half-done.
-
-A game process is started by running the server binary again (```std::env::current_exe()```) with the hidden flags ```--game-session --game-id <id> --seed <seed>```, so it shows up as ```tetris-server``` for ```measure.sh``` and ```pidstat```. The two players' sockets are passed to it as file descriptors 3 and 4, with ```dup2``` between ```fork``` and ```exec``` (```CommandExt::pre_exec```). The game process then talks to both clients directly: it sends ```GAME_START```, runs the same absolute-deadline tick loop as the other servers, and at the start of every tick reads every ```INPUT``` that has arrived since the last one from both sockets (non-blocking) before calling ```GameSession::tick()```. At the end, it sends ```GAMEOVER```, prints ```RESULT <0|1|draw>``` to its stdout, and then writes the game's trace and tick stats.
-
-While a client is in a game, the parent does not read its socket, so the two processes never compete for its bytes. The parent reads every game process's stdout through a pipe in the same ```poll``` loop, and as soon as the ```RESULT``` line arrives, it updates the leaderboard and starts reading both players' sockets again, so a ```MATCHMAKE``` sent right after ```GAMEOVER``` is only read once the result is recorded. The parent reaps the game process once its stdout closes.
-
-We report results back through the game process's stdout because the parent already needs one fd per game to know when it ends, and a pipe gives both the result and the end of the process (end of file) in one place that ```poll``` can wait on. A socket would work the same way but needs an address, and a shared file would need polling. Handing the clients' sockets to the game process, rather than having the parent forward every ```INPUT``` and ```FRAME``` through a pipe, means the parent does no work per tick, so it only handles registration, leaderboards and matchmaking, no matter how many games are running.
 
 #### Async server
-The async server ([```async_server```](src/server/async_server.rs)) has the same structure as the multi-threaded server, but every thread is a ```tokio``` task on the default multi-threaded runtime, which runs all tasks on one worker thread per CPU:
-1) One task per connection reads lines with ```AsyncBufReadExt::read_line```, and a second task per connection writes the lines queued for it to the socket.
-2) One task per game sleeps until each tick's absolute deadline with ```tokio::time::sleep_until```, then ticks the game and queues a ```FRAME``` for both players.
+The async server ([```async_server```](src/server/async_server/mod.rs)) has the same structure as the multi-threaded server, but every thread is a ```tokio``` task on the default multi-threaded runtime, which runs all tasks on one worker thread per CPU:
+1) One task per connection ([```connection.rs```](src/server/async_server/connection.rs)) reads lines with ```AsyncBufReadExt::read_line``` on the read half of the socket.
+2) One task per game ([```game.rs```](src/server/async_server/game.rs)) sleeps with ```tokio::time::sleep``` until each tick's absolute deadline, then ticks the game and writes the ```FRAME``` to both players.
 3) One matchmaker task runs every $10 \ ms$, and one saver task runs every second.
 
-The shared state and its ```std::sync::Mutex```es are the same as in the multi-threaded server. Every lock is held only for a few operations and never across an ```.await```, so a task never blocks a worker thread while waiting for another task. Instead of a per-connection writer lock, each connection has a bounded channel (```tokio::sync::mpsc```) of 256 lines to its writer task, so a game task never waits on a socket: ```try_send``` either queues the line or fails if the client has stopped reading (about $4 \ s$ of ```FRAME```s behind), which counts as a disconnect, like the multi-threaded server's write timeout. File writes (traces, tick stats, the leaderboard and match stats) block, so they run on tokio's blocking thread pool with ```spawn_blocking``` instead of on the worker threads.
+The shared state and its ```std::sync::Mutex```es are the same as in the multi-threaded server, and every one of them is held only for a few operations and never across an ```.await```, so a task never blocks a worker thread while it waits. For example, a connection task clones its ```GameLink``` out of its game lock before it ```.await```s anything. The only lock that is held across an ```.await``` is each connection's writer, which is a ```tokio::sync::Mutex``` around the socket's write half: a game task and a connection task can both write to the same client, and while one waits for the socket, the other yields instead of blocking a worker thread. Every write is wrapped in a $2 \ s$ ```tokio::time::timeout```, the async version of the multi-threaded server's write timeout. File writes block, so the traces, tick stats and leaderboard are written with ```spawn_blocking``` on tokio's blocking thread pool, and the match stats with ```tokio::fs```.
 
-Tokio's timers have a resolution of $1 \ ms$, so ```sleep_until``` can wake a task up to $1 \ ms$ after the tick's deadline. On a laptop, $5.3\%$ of the async server's ticks were more than $1 \ ms$ late with only 40 bots, compared to $0.7\%$ for the multi-process server, so the async server's tick lateness has a floor of about $1 \ ms$ that does not come from load.
+Tokio's timers have a resolution of $1 \ ms$, so ```sleep``` can wake a task up to $1 \ ms$ after the tick's deadline. On a laptop with only 40 bots, $11.3\%$ of the async server's ticks were more than $1 \ ms$ late, compared to $0.7\%$ for the multi-process server, so the async server's tick lateness has a floor of about $1 \ ms$ that does not come from load.
+
+#### Choices shared by all three servers
+**Connections.** Every server plays a game on the same TCP connection that the client used to ```MATCHMAKE```, rather than opening a new one. This keeps one socket (and one file descriptor) per bot instead of two, needs no way to tell a new connection which game it belongs to, and lets a bot queue again right after ```GAMEOVER```. In the multi-process server, it means handing that socket to the game process and back, rather than the game process accepting its own connections.
+
+**Malformed lines inside a game.** A malformed line inside a game is ignored and the player's input slot is left unchanged, rather than answered with ```ERR```. The client is not reading replies during a game, only ```FRAME```s, so an ```ERR``` in between ```FRAME```s could confuse it, and ignoring the line is the same as the client having sent nothing, which already means ```E```. We would not want this if inputs could be lost or corrupted in a way the client needs to know about (e.g. a buggy client that never learns its moves are malformed), or for a human player, for whom a silently dropped move is confusing; there, the server should report the error out of band.
+
+**Which paradigm was easiest.** The multi-threaded server was the easiest to design and implement: blocking reads, one ```sleep``` per game and a few ```Mutex```es map directly onto the problem. The async server reused the same design almost line for line, with the extra care of never holding a ```std::sync::Mutex``` across an ```.await```. The multi-process server was the hardest, since without threads the parent had to become an event loop with non-blocking sockets, output buffers and ```poll```, and passing sockets to child processes needed ```fork```/```exec``` details (```dup2``` in ```pre_exec```) that the other two servers never deal with.
 
 ### [```load_generator```](src/bin/load-generator.rs)
 The ```load_generator``` module contains logic for whatever ```load-generator``` needs: a load generator for part 5. It runs ```N``` bots concurrently against a server for a fixed duration, where each bot registers, queues, plays, waits a random delay, and queues again.
@@ -249,8 +243,29 @@ All of the runs above were made before we fixed the client's missing ```TCP_NODE
 ## 5. Analysis
 
 ## 6. Optimizations
+Based on our measurements, we made the following changes:
+1) **Client ```TCP_NODELAY```.** The traces showed the ```good-bot``` oscillating (```LRLRLR...```) and losing to ```random-bot```, and logging the client's sends against the server's ```FRAME```s showed every move landing one tick late because of Nagle's algorithm (see ```client```). Setting ```TCP_NODELAY``` on the client fixed this, and the ```good-bot``` went from losing 17 of 17 games against ```random-bot``` to winning 12 of 14. All three servers also set ```TCP_NODELAY``` on their side, so a ```FRAME``` is never held back waiting for an acknowledgement.
+2) **Cheap load bots.** Our first measurements were limited by the client VM, not the server: 10 ```good-bot```s saturated a 2-vCPU client VM. Switching most of the load to ```random-bot```, which does no search, let one client VM drive up to $N = 5000$ bots (see Methodology).
+3) **No per-tick I/O for measurements.** Tick timestamps stay in a preallocated ```Vec<u32>``` per game and are written once the game ends, and the match stats are appended once a second, so measuring does not add a write per tick to every game.
+4) **Absolute tick deadlines.** Every server sleeps until ```start + k * TICK_PERIOD``` instead of for ```TICK_PERIOD``` after the previous tick, so one late tick does not push back every later tick, and lateness does not accumulate over a game.
+5) **Moving results off the server VM.** A 30-minute run writes around $48 \ KB$ of traces and tick stats per game, and our first runs filled the server VM's $10 \ GB$ disk during $N = 2000$. ```run-test.sh``` now streams each run's results to the laptop and deletes them from the server VM.
+
+We considered but did not have time to measure these memory and CPU optimizations:
+1) **Smaller thread stacks** (multi-threaded server). Every thread reserves a $2 \ MB$ stack by default, of which only the pages it touches count towards PSS. ```std::thread::Builder::stack_size``` could lower the reservation, but the measured cost is already only around $78 \ KB$ per bot, most of which is not stack.
+2) **Fewer threads per game** (multi-threaded server). A game's two connection threads and its game thread could become one thread, or games could share a pool of threads that each tick many games, so the number of threads that wake up every $16.67 \ ms$ no longer grows with $N$. Our results suggest that the cost of switching between around 3750 threads is what saturates the CPU at $N = 2500$.
+3) **Not running ```--tick-stats``` during memory runs**, which would remove up to $72 \ KB$ of tick offsets per game from the memory measurements.
+4) **One process for many games** (multi-process server). Each game process pays for its own copy of the resources, its own heap and its own page tables. A pool of game processes that each run many games would keep the isolation between groups of games while sharing those costs.
 
 ## 7. Multiplayer Bot
+### Best bot submission
+Our best bot submission is ```good-bot``` (```MultiplayerPlacementBot```), packaged as its own crate in [```best-bot/```](best-bot/Cargo.toml) so that its only binary is the bot itself. ```best-bot``` has the same command line as ```tetris-client```, but always plays ```good-bot```:
+```
+best-bot --server <host:port> register --username <name>
+best-bot --server <host:port> matchmake --username <name> [--resources <dir>]
+best-bot --server <host:port> leaderboard
+```
+Since ```cargo package``` only includes files inside a crate's directory, the crate has its own copy of the Tetris engine and bots (```src/tetris/```), ```protocol.rs```, ```client.rs``` (including the ```TCP_NODELAY``` fix) and ```resources/```, rather than depending on the main crate. If ```--resources``` is not given, it uses ```./resources``` if it exists, and otherwise the crate's own ```resources/```. It is built with ```cd best-bot && cargo build --release```, and ```cargo package``` in ```best-bot/``` produces a crate that builds only the ```best-bot``` binary.
+
 ### Changes since P5
 The ```good-bot```'s search is unchanged from P5 (see the P5 design document): it searches every placement of the current piece and the next piece (```DEPTH = 1```) in parallel with Rayon, plans once per piece, and replans whenever the applied action does not match its plan. We made the following changes for P6:
 1) ```MultiplayerPlacementBot::from_config``` builds the bot from an already loaded config, which the client reseeds with the seed from ```GAME_START```, so the bot's copy of both games spawns the same pieces as the server's.
@@ -284,3 +299,15 @@ Elo assumes that the chance of one player beating another depends only on the di
 A system that also tracks how certain each rating is, such as Glicko or TrueSkill, would fit better: a new bot's rating would move quickly and then settle as it plays more games, rather than every game moving the rating by up to $K = 32$, so chance results between identical bots would spread their ratings much less.
 
 ## 8. Conclusion
+**A million concurrent clients.** For a Tetris server under our protocol with a million or more clients, we think async is the most appropriate paradigm. Every game is the same small amount of work every $16.67 \ ms$, and every client is a socket that is idle almost all the time, which is exactly the workload async runtimes are built for: a task costs a few hundred bytes to a few kilobytes and switching between tasks does not go through the kernel. A thread per connection and per game would need around 1.5 million threads, each with its own stack and its own kernel scheduling, and our multi-threaded server already spends most of its CPU switching between threads at $N = 2500$. At around $78 \ KB$ per bot, a million bots would need around $78 \ GB$ of memory for the threads alone. A process per game adds a process (and its page tables and a copy of the resources) for every 2 clients on top of that, so 500,000 processes for a million clients. No single machine runs a million clients at 60 Hz, so in practice the server would be many async server instances behind a matchmaking service, each handling as many games as its CPUs allow.
+
+**UDP netcode.** With a more realistic netcode built on UDP, the server would no longer keep a TCP connection per client: it would read datagrams from one socket and send each game's state at a fixed rate, accepting that some packets are lost. That makes async (or a few threads each running a fixed set of games in an event loop) even more attractive, as there are no per-connection sockets to block on at all, and a whole machine could be served from a handful of UDP sockets. The multi-process design would fit worse, as handing one UDP socket to many game processes would need the parent to forward every datagram.
+
+**Running bots on the server.** If the server had to run its own bots, the work per tick would be dominated by bot searches, which are CPU-heavy and take far longer than a tick of the game itself (our ```good-bot```'s search uses several milliseconds of CPU per piece, in parallel with Rayon). Running them on async worker threads would block the runtime and make every game on that worker late, so bots would have to run on a separate thread pool (e.g. ```spawn_blocking``` or Rayon), with the async part only handling the network. Processes would also become more attractive: a bot in its own process is isolated, can be limited with CPU quotas, and a crashing or misbehaving bot cannot take down the server or other games. So we would choose async for the network and matchmaking, with bots on a separate pool of threads or processes sized to the machine's CPUs.
+
+**More regions.** Supporting more regions needs one or more server instances per region, so that each player's moves reach their game server within a tick. This raises several complications:
+1) **Consistent leaderboard.** Every region updates Elos, so the leaderboard can no longer be one file behind one lock. It needs a shared database or a primary that all regions send results to, and a ```LEADERBOARD``` in one region may not yet show a game that just finished in another.
+2) **Unique usernames and one game at a time.** Registering the same username in two regions at once, or a bot queuing in two regions at once, needs coordination between regions (e.g. a global registry of usernames and of who is playing).
+3) **Matchmaking across regions.** Matching only within a region keeps latency low but splits the queue, which increases queue times and lowers fun in regions with few players. Matching across regions means one of the two players has a high latency, which is unfair under a protocol where a move that arrives late becomes ```E```.
+4) **Game ids and traces** have to be unique across all servers, e.g. by prefixing them with the region and server.
+5) **Failures.** A region or the link between regions can fail, so results that could not be sent to the shared leaderboard have to be retried without being counted twice.
