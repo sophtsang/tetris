@@ -66,8 +66,16 @@ pub struct ServerArgs {
 
     /// Internal: run as a game-session child process (multi-process mode only).
     /// The parent passes whatever the child needs; see `multi_process.rs`.
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, requires_all = ["p1_fd", "p2_fd"])]
     pub game_session: bool,
+
+    // Internal: for game-session mode, the file descriptor of the TCP stream for player 1.
+    #[arg(long, hide = true)]
+    pub p1_fd: Option<i32>,
+
+    // Internal: for game-session mode, the file descriptor of the TCP stream for player 2.
+    #[arg(long, hide = true)]
+    pub p2_fd: Option<i32>,
 }
 
 /// Runs the server in the mode chosen on the command line.
