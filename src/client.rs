@@ -20,6 +20,9 @@ pub struct GameConnection {
 impl Client {
     pub fn connect(server_addr: &str) -> io::Result<Self> {
         let write_stream = TcpStream::connect(server_addr)?;
+        // without this, Nagle holds each INPUT until the previous one is acked,
+        // which only happens with the next FRAME, so every move lands a tick late
+        write_stream.set_nodelay(true)?;
         let read_stream = write_stream.try_clone()?;
 
         Ok(Client {

@@ -42,8 +42,8 @@ def server_files(run):
                 yield name, tar.extractfile(member).read().decode()
 
 
-def cpu_per_second(text):
-    """Total %CPU of all tetris-server processes for each pidstat sample."""
+def cpu_per_second(text, command="tetris-server"):
+    """Total %CPU of all `command` processes for each pidstat sample."""
     totals = defaultdict(float)
     columns = None
     for line in text.splitlines():
@@ -51,7 +51,7 @@ def cpu_per_second(text):
             columns = line[1:].split()
             continue
         fields = line.split()
-        if columns and len(fields) == len(columns) and fields[-1] == "tetris-server":
+        if columns and len(fields) == len(columns) and fields[-1] == command:
             row = dict(zip(columns, fields))
             totals[row["Time"]] += float(row["%CPU"])
     return list(totals.values())
@@ -85,8 +85,12 @@ def summarize(run):
         elif name == "cpu.txt":
             cpu = cpu_per_second(text)
 
+    client_cpu = []
+    for path in run.glob("load-c*-cpu.txt"):
+        client_cpu += cpu_per_second(path.read_text(), "load-generator")
+
     active, errors, bot_games = [], 0, 0
-    for path in run.glob("load-c*.csv"):
+    for path in sorted(run.glob("load-c*.csv")):
         rows = list(csv.DictReader(path.open()))
         # the first row is still ramping up; the tail after the deadline drains
         busy = [float(r["active_pct"]) for r in rows[1:] if int(r["queued"]) + int(r["playing"]) > 0]
@@ -105,6 +109,8 @@ def summarize(run):
         "lateness_p50_ms": percentile(lateness, 50),
         "lateness_p99_ms": percentile(lateness, 99),
         "lateness_max_ms": max(lateness, default=math.nan),
+        "late_1ms_pct": 100 * sum(l > 1 for l in lateness) / len(lateness) if lateness else math.nan,
+        "late_tick_pct": 100 * sum(l > 1000 / 60 for l in lateness) / len(lateness) if lateness else math.nan,
         "queue_p50_ms": percentile(queue_ms, 50),
         "queue_p99_ms": percentile(queue_ms, 99),
         "fun_mean": mean(fun),
@@ -114,6 +120,8 @@ def summarize(run):
         "processes_peak": max(procs, default=0),
         "cpu_mean_pct": mean(cpu),
         "cpu_peak_pct": max(cpu, default=math.nan),
+        "client_cpu_mean_pct": mean(client_cpu),
+        "client_cpu_peak_pct": max(client_cpu, default=math.nan),
         "active_mean_pct": mean(active),
         "bot_games": bot_games,
         "client_errors": errors,
@@ -134,6 +142,7 @@ def plot(rows, out):
         ("cpu_mean_pct", "mean CPU (%, 200 = both vCPUs)"),
         ("queue_p99_ms", "p99 queue time (ms)"),
         ("fun_mean", "mean fun score"),
+        ("client_cpu_mean_pct", "mean client VM load-generator CPU (%, per VM summed)"),
     ]
     by_mode = defaultdict(list)
     for row in rows:
@@ -167,7 +176,8 @@ def main():
             writer.writerow({k: f"{v:.3f}" if isinstance(v, float) else v for k, v in row.items()})
 
     keys = ["mode", "n", "games", "lateness_p99_ms", "pss_peak_mb", "cpu_mean_pct",
-            "queue_p99_ms", "fun_mean", "active_mean_pct", "client_errors"]
+            "queue_p99_ms", "fun_mean", "client_cpu_mean_pct", "active_mean_pct",
+            "client_errors"]
     print("  ".join(f"{k:>15}" for k in keys))
     for row in rows:
         print("  ".join(f"{row[k]:>15.2f}" if isinstance(row[k], float) else f"{row[k]:>15}" for k in keys))

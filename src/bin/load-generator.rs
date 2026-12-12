@@ -41,7 +41,8 @@ struct Args {
     #[arg(long, default_value = "load")]
     prefix: String,
 
-    /// Bots to use, comma separated. Bot i plays bots[i % len].
+    /// Bots to use, comma separated, each with an optional integer weight:
+    /// `random-bot:249,good-bot:1` makes 1 bot in 250 a good-bot.
     #[arg(long, value_delimiter = ',', default_value = "good-bot")]
     bots: Vec<String>,
 
@@ -92,10 +93,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     if !(args.active_target > 0.0 && args.active_target <= 1.0) {
         return Err("--active-target must be in (0, 1]".into());
     }
-    for bot in &args.bots {
-        if !BOT_NAMES.contains(&bot.as_str()) {
-            return Err(format!("unknown bot {bot}; choose from {BOT_NAMES:?}").into());
+    let mut bots = Vec::new();
+    for entry in &args.bots {
+        let (name, weight) = match entry.split_once(':') {
+            Some((name, weight)) => (name, weight.parse::<usize>().map_err(|_| format!("bad weight in {entry}"))?),
+            None => (entry.as_str(), 1),
+        };
+        if !BOT_NAMES.contains(&name) {
+            return Err(format!("unknown bot {name}; choose from {BOT_NAMES:?}").into());
         }
+        bots.extend(std::iter::repeat_n(name.to_string(), weight));
+    }
+    if bots.is_empty() {
+        return Err("--bots needs at least one bot with a weight above 0".into());
     }
     let (config, tetrominoes) = load_resources(&args.resources)?;
 
@@ -119,7 +129,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     for i in 0..args.n {
         let shared = Arc::clone(&shared);
         let username = format!("{}-{i}", args.prefix);
-        let bot_name = args.bots[i % args.bots.len()].clone();
+        let bot_name = bots[i % bots.len()].clone();
         let start_delay = Duration::from_secs_f64(rand::random::<f64>() * args.ramp_secs as f64);
         thread::Builder::new()
             .name(username.clone())

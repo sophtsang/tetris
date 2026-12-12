@@ -4,7 +4,7 @@ use crate::load_resources::load_resources;
 use crate::multiplayer::GameLog;
 use crate::resources::{Config, Tetrominoes};
 use rayon::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
@@ -94,6 +94,46 @@ impl MultiPlayerBot for BadBot {
 
     fn get_move(&self) -> TetrisAction {
         TetrisAction::H
+    }
+
+    fn update_with(&mut self, _p_actions: &[TetrisAction]) {}
+}
+
+/// Load-testing bot: plays uniformly random moves, never hard drops, and does
+/// no search, so it costs almost no CPU. Without hard drops a game lasts
+/// about 2800 ticks (47 s) before a player tops out.
+pub struct RandomBot {
+    state: Cell<u64>,
+}
+
+impl RandomBot {
+    const MOVES: [TetrisAction; 6] = [
+        TetrisAction::C,
+        TetrisAction::W,
+        TetrisAction::L,
+        TetrisAction::R,
+        TetrisAction::D,
+        TetrisAction::E,
+    ];
+
+    pub fn with_seed(seed: u64) -> Self {
+        Self { state: Cell::new(seed | 1) }
+    }
+}
+
+impl MultiPlayerBot for RandomBot {
+    fn new(_config: &Path) -> Self {
+        Self::with_seed(rand::random())
+    }
+
+    fn get_move(&self) -> TetrisAction {
+        // xorshift64
+        let mut x = self.state.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state.set(x);
+        Self::MOVES[(x % Self::MOVES.len() as u64) as usize]
     }
 
     fn update_with(&mut self, _p_actions: &[TetrisAction]) {}
@@ -331,7 +371,7 @@ impl MultiPlayerBot for MultiplayerPlacementBot {
 
 /// Names accepted by `bot_from_name`. Add bot variants (weaker or different
 /// strategies for the load generator) here and in `bot_from_name`.
-pub const BOT_NAMES: &[&str] = &["good-bot", "bad-bot"];
+pub const BOT_NAMES: &[&str] = &["good-bot", "bad-bot", "random-bot"];
 
 /// Gets a bot from its corresponding name, using the seed in `config.json`.
 pub fn bot_from_name(bot_name: &str, resources: &Path) -> Result<Box<dyn MultiPlayerBot>, String> {
@@ -349,6 +389,7 @@ pub fn bot_from_config(
     match bot_name {
         "good-bot" => Ok(Box::new(MultiplayerPlacementBot::from_config(config, tetrominoes))),
         "bad-bot" => Ok(Box::new(BadBot)),
+        "random-bot" => Ok(Box::new(RandomBot::with_seed(rand::random()))),
         other_name => Err(format!("{other_name} is not a valid bot type")),
     }
 }
