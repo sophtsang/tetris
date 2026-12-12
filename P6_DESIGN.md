@@ -19,7 +19,7 @@ The ```server``` module contains logic for whatever ```tetris-server``` needs: a
 The three concurrency paradigms are:
 1) [```multi_process```](src/server/multi_process.rs)
 2) [```threads```](src/server/threads/mod.rs)
-3) [```async_server```](src/server/async_server.rs)
+3) [```async_server```](src/server/async_server)
 
 and all three servers drive the same ```GameSession::tick()``` and share the same ```Leaderboard``` and ```Matchmaker```. Code that does not depend on the paradigm lives in [```common```](src/server/common.rs): the tick period ```TICK_PERIOD``` $= \frac{1}{60} \ s$ (kept in nanoseconds), unique game ids of the form ```<server start time>-<counter>```, and ```write_game_files```, which writes a finished game's trace and tick stats.
 
@@ -54,14 +54,18 @@ Each socket sets ```TCP_NODELAY```, as every ```FRAME``` is a small message that
 #### Multi-process server
 
 #### Async server
-The async server ([```async_server```](src/server/async_server.rs)) has the same structure as the multi-threaded server, but every thread is a ```tokio``` task on the default multi-threaded runtime, which runs all tasks on one worker thread per CPU:
-1) One task per connection reads lines with ```AsyncBufReadExt::read_line```, and a second task per connection writes the lines queued for it to the socket.
-2) One task per game sleeps until each tick's absolute deadline with ```tokio::time::sleep_until```, then ticks the game and queues a ```FRAME``` for both players.
+The async server ([```async_server```](src/server/async_server)) has the same structure as the multi-threaded server, but every thread is a ```tokio``` task on the default multi-threaded runtime, which runs all tasks on one worker thread per CPU. 
+
+The async server was written by copying the multi-threaded server, then replacing every instance of thread spawning with a ```tokio``` task, distinguishing between blocking and non-blocking tasks. There are otherwise minimal architectural differences, mostly replacing the appropriate function calls and types with their ```tokio``` equivalents and adding ```.await``` where necessary.
+
+In particular: 
+1) The TCP socket is split into read and write halves with ```into_split```, and then a ```tokio::sync::Mutex``` is used to write each response.
+2) One task per game sleeps until each tick's absolute deadline with ```tokio::time::sleep(deadline - now)```, then ticks the game and queues a ```FRAME``` for both players.
 3) One matchmaker task runs every $10 \ ms$, and one saver task runs every second.
 
-The shared state and its ```std::sync::Mutex```es are the same as in the multi-threaded server. Every lock is held only for a few operations and never across an ```.await```, so a task never blocks a worker thread while waiting for another task. Instead of a per-connection writer lock, each connection has a bounded channel (```tokio::sync::mpsc```) of 256 lines to its writer task, so a game task never waits on a socket: ```try_send``` either queues the line or fails if the client has stopped reading (about $4 \ s$ of ```FRAME```s behind), which counts as a disconnect, like the multi-threaded server's write timeout. File writes (traces, tick stats, the leaderboard and match stats) block, so they run on tokio's blocking thread pool with ```spawn_blocking``` instead of on the worker threads.
+The shared state and its ```std::sync::Mutex```es are the same as in the multi-threaded server. Every lock is held only for a few operations and never across an ```.await```, so a task never blocks a worker thread while waiting for another task. File writes (traces, tick stats, the leaderboard and match stats) block, so they run on tokio's blocking thread pool with ```spawn_blocking``` instead of on the worker threads.
 
-Tokio's timers have a resolution of $1 \ ms$, so ```sleep_until``` can wake a task up to $1 \ ms$ after the tick's deadline. On a laptop, $5.3\%$ of the async server's ticks were more than $1 \ ms$ late with only 40 bots, compared to $0.7\%$ for the multi-process server, so the async server's tick lateness has a floor of about $1 \ ms$ that does not come from load.
+Tokio's timers have a resolution of $1 \ ms$, so ```tokio::time::sleep``` can wake a task up to $1 \ ms$ after the tick's deadline. On a laptop, $5.3\%$ of the async server's ticks were more than $1 \ ms$ late with only 40 bots, compared to $0.7\%$ for the multi-process server, so the async server's tick lateness has a floor of about $1 \ ms$ that does not come from load.
 
 ### [```load_generator```](src/bin/load-generator.rs)
 The ```load_generator``` module contains logic for whatever ```load-generator``` needs: a load generator for part 5. It runs ```N``` bots concurrently against a server for a fixed duration, where each bot registers, queues, plays, waits a random delay, and queues again.
@@ -189,7 +193,10 @@ To check that the measurements work, we ran ```--tick-stats``` on a single game 
 
 One noticeable measurement is the slightly negative lateness values, which could be attributed to the fact that lateness is measured from $t_0$, which itself was late, given that it was taken after the first sleep wakes up. A later tick that wakes up faster than tick 0 would be a few microseconds early and cause this negative lateness.
 
-## 4. Results
+## 4, 5. Results & Analysis
+
+Note: we put the analysis for each chart/table next to the figures themselves, so this section covers both sections 4 and 5 of the P6 design writeup.
+
 ### Upper-bound sweep: multi-threaded server
 To find the upper bound of ```N``` for the multi-threaded server, we ran 120-second runs on the testbed (1 server VM, 1 client VM) with about 4 ```good-bot```s and the rest ```random-bot```s (```--bots random-bot:<N/4 - 1>,good-bot:1```). CPU is out of $200\%$ (2 vCPUs), memory is the server's peak summed PSS, and lateness is over every tick of every game in the run.
 
@@ -232,7 +239,22 @@ Peaks of server CPU above $200\%$ in ```pidstat```'s output (up to $658\%$ at $N
 
 All of the runs above were made before we fixed the client's missing ```TCP_NODELAY``` (see ```client```), so the 4 ```good-bot```s in each run lost most of their games and ended at the bottom of the leaderboard (Elo $540$ to $911$). This does not change the server's measurements, since the server does the same work on every tick whatever the inputs are, and the ```good-bot```s make up at most $0.2\%$ of the bots for $N \geq 2000$. The mean fun is mostly from ```random-bot``` against ```random-bot``` matches, whose Elos spread out only through chance (see Multiplayer Bot).
 
-## 5. Analysis
+### Upper-bound sweep: async server
+
+We started the sweep at $N=1000$, based on knowledge from manual testing that we clearly would not saturate at lower values.
+
+| $N$ | Server CPU mean / peak | Client CPU mean | Server memory | Server threads | p99 / max tick lateness | Ticks $> 1 \ ms$ late | Ticks $> 16.7 \ ms$ late | p99 queue time | Client errors |
+|---|---|---|---|---|---|---|---|---|---|
+| 1000 | $26.4\%$ / $43\%$ | $56\%$ | $54.1 \ MB$ | 6 | $1.48$ / $4 \ ms$ | $7.25\%$ | $0\%$ | $0.28 \ s$ | 0 |
+| 2000 | $75.8\%$ / $127\%$ | $127\%$ | $105.4 \ MB$ | 6 | $1.66$ / $11 \ ms$ | $11.78\%$ | $0\%$ | $0.15 \ s$ | 0 |
+| 2500 | $93.6\%$ / $155\%$ | $144\%$ | $88.7 \ MB$ | 6 | $1.75$ / $17 \ ms$ | $9.70\%$ | $0\%$ | $0.12 \ s$ | 0 |
+| 3000 | $75.1\%$ / $121\%$ | $143\%$ | $157.9 \ MB$ | 7 | $1.62$ / $7 \ ms$ | $8.17\%$ | $0\%$ | $0.10 \ s$ | 0 |
+| 4000 | $92.3\%$ / $159\%$ | $146\%$ | $202.0 \ MB$ | 7 | $1.62$ / $23 \ ms$ | $5.60\%$ | $0.01\%$ | $0.08 \ s$ | 0 |
+| 5000 | $108.8\%$ / $177\%$ | $181\%$ | $185.7 \ MB$ | 7 | $4.03$ / $144 \ ms$ | $7.31\%$ | $0.26\%$ | $0.06 \ s$ | 0 |
+
+Our upper-bound sweep for the async server found that the VM was saturated at $N=2500$, and errors began occurring more rampantly at $N=5000$. This is because, rather than having a strict one-to-one correspondence of operating system threads to clients, OS overhead is massively minimized by allowing tokio's runtime to manage tasks. The async server also uses less memory at $N=2000$ and $N=1000$ than the multi-threaded version because of this lack of OS overhead.
+
+### 30-minute runs: async server
 
 ## 6. Optimizations
 
